@@ -6,7 +6,6 @@
 
 特性：单文件、无外部资源；顶栏导航平滑滚动、悬停反馈、响应式栅格、首屏淡入、
 明暗主题切换（本地 JSON 持久化）、命令一键复制。
-适配目标版本：cs-ui 0.1.1（底层 Flet 1.0.5）。
 """
 
 from __future__ import annotations
@@ -475,18 +474,21 @@ class LandingSite:
     def _architecture(self) -> ui.Control:
         steps = [
             (
-                "引擎层 engine.py",
-                "ctypes 直调 Everything 1.5 SDK DLL，串行锁 + 看门狗 + 索引变更监听。",
+                "搜索内核 everything_engine.py",
+                "ctypes 直调 Everything 1.5 SDK DLL，分页查询 + 串行锁 + 内容搜索看门狗。",
             ),
             (
-                "数据层",
-                "store 负责配置/书签 JSON，history 用 SQLModel/SQLite 记录运行次数。",
+                "模型与基础设施",
+                "Models 定义实体与 Protocol 端口；infra 负责 JSON / SQLite 持久化与 Win32 能力。",
             ),
             (
-                "控制层 controller",
-                "搜索防抖、分页、选中、文件动作、窗口与快捷键按职责拆分。",
+                "服务与控制层",
+                "service 编排业务，viewmodel 负责防抖、分页、选中、窗口与快捷键。",
             ),
-            ("界面层 ui", "cs-ui 声明式组件（底层 Flet）：f(state) 自动重绘，设计令牌统一视觉。"),
+            (
+                "界面层 view",
+                "cs-ui 声明式组件：f(state) 自动重绘，设计令牌统一视觉。",
+            ),
             (
                 "系统集成",
                 "pystray 托盘、pynput 全局热键、WH_MOUSE_LL 滚轮桥，全部守护线程运行。",
@@ -570,7 +572,7 @@ class LandingSite:
             (
                 1,
                 "安装依赖",
-                "pip install -r requirements.txt",
+                "pip install -e .",
                 "需要 Python 3.12+，并安装/运行 Everything 1.5（x64）。",
             ),
             (
@@ -588,8 +590,8 @@ class LandingSite:
             (
                 4,
                 "打包发布",
-                "flet build windows",
-                "产出独立 exe；assets 内放置字体与图标即可离线运行。",
+                "按项目打包脚本构建",
+                "产出独立 exe；assets 内放置图标资源即可离线运行。",
             ),
         ]
         return ui.Container(

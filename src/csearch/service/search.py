@@ -54,12 +54,7 @@ class SearchService:
     async def search_page(
         self, query: str, sort_val: int, offset: int = 0, count: int = PAGE_SIZE
     ) -> SearchOutcome:
-        """一次线程池往返内完成「分页查询 + 运行次数回填」。
-
-        原先 search 与 get_counts 各占一次线程往返，界面上表现为结果集到了却还要
-        再等一个来回才落地。合并后只剩一次切换；顺带补上增量加载分页的运行次数
-        （原先只有首页回填，后续页的「次数」列恒为空）。
-        """
+        """一次线程池往返内完成「分页查询 + 运行次数回填」（含增量加载页）。"""
         return await asyncio.to_thread(self._query_page, query, sort_val, offset, count)
 
     def _query_page(

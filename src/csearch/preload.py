@@ -20,14 +20,13 @@
 使用方式：
 - ``start()`` 在 ``csearch.bootstrap`` 模块导入时调用（即 ``ui.run`` 之前）；
 - ``wait()`` 在首帧占位组件里等待完成（放到线程池里等，别阻塞事件循环）；
-- 任何一层导入失败都会记在 ``error()`` 里，由调用方决定怎么提示，绝不让启动线程裸崩。
+- 导入异常在守护线程里直接打印回溯（便于开发排查），但不阻断主线程与预热闸门。
 """
 
 from __future__ import annotations
 
 import importlib
 import threading
-import traceback
 
 # 需要预热的重模块：按「导入图顺序」排列，避免重复触发同一棵子树
 _MODULES: tuple[str, ...] = (
@@ -39,20 +38,15 @@ _MODULES: tuple[str, ...] = (
 )
 
 _done = threading.Event()
-_error: BaseException | None = None
-_error_traceback = ""
 _thread: threading.Thread | None = None
 
 
 def _run() -> None:
-    global _error, _error_traceback
     try:
         for name in _MODULES:
             importlib.import_module(name)
-    except BaseException as e:  # noqa: BLE001 —— 预加载失败必须留给 boot 决定如何降级
-        _error = e
-        _error_traceback = traceback.format_exc()
     finally:
+        # 异常照常回溯到 stderr（开发期可见），但闸门必须放行，否则首帧永久卡在占位页
         _done.set()
 
 
@@ -73,13 +67,3 @@ def done() -> bool:
 def wait(timeout: float | None = None) -> bool:
     """等待预加载结束（阻塞）。调用方应放在 ``asyncio.to_thread`` 里。"""
     return _done.wait(timeout)
-
-
-def error() -> BaseException | None:
-    """预加载期间的异常（无则 None）。"""
-    return _error
-
-
-def error_traceback() -> str:
-    """预加载异常的完整回溯文本（便于排查，勿上抛）。"""
-    return _error_traceback

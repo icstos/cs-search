@@ -18,7 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 from csearch._paths import assets_dir
-from csearch.models.constants import DEFAULT_HOTKEY, is_valid_hotkey
+from csearch.models.constants import DEFAULT_HOTKEY, ICON_ASSET, is_valid_hotkey
 
 # pystray / pynput / Pillow 为可选依赖。三者合计约 0.8s 导入，而托盘与热键都是
 # 「窗口起来之后才有意义」的能力，因此推迟到 start()/set_hotkey() 真正用到时再导入，
@@ -59,8 +59,6 @@ def _load_deps() -> None:
     keyboard = _keyboard
 
 
-# 托盘图标候选（兼容历史拼写 icon_widows.ico）
-_ICON_CANDIDATES = ("icon_windows.ico", "icon_widows.ico", "icon.ico")
 _CB = Callable[[], None]
 
 # 热键组合 → pynput GlobalHotKeys 语法
@@ -117,12 +115,8 @@ def _combo_held(combo: str) -> bool:
 
 def _default_icon_path() -> str | None:
     """定位项目 assets 目录下的托盘图标（路径解析见 csearch._paths）。"""
-    assets = assets_dir()
-    for name in _ICON_CANDIDATES:
-        path = os.path.join(assets, name)
-        if os.path.isfile(path):
-            return path
-    return None
+    path = os.path.join(assets_dir(), ICON_ASSET)
+    return path if os.path.isfile(path) else None
 
 
 def _make_placeholder_icon(size: int = 64):
@@ -186,7 +180,6 @@ class PystrayTray:
         on_show: _CB | None = None,
         on_hide: _CB | None = None,
         on_quit: _CB | None = None,
-        extra_menu_items: list | None = None,
     ) -> None:
         self._icon_path = icon_path if icon_path else _default_icon_path()
         self._title = title
@@ -196,7 +189,6 @@ class PystrayTray:
         self._on_show = on_show
         self._on_hide = on_hide
         self._on_quit = on_quit
-        self._extra_items = extra_menu_items or []
 
         self._lock = threading.Lock()
         self._started = False
@@ -266,10 +258,6 @@ class PystrayTray:
         self._hotkey_combo = (combo or "").strip().lower()
         return self._start_hotkey()
 
-    def toggle_window(self) -> None:
-        """主动切换主窗口显示/隐藏（等价于左键单击托盘）。"""
-        self._fire(self._on_toggle)
-
     def notify(self, message: str, title: str | None = None) -> None:
         """托盘气泡提示（尽力而为；平台不支持时静默忽略）。"""
         icon = self._icon
@@ -282,18 +270,13 @@ class PystrayTray:
 
     # ------------------------------------------------------------ 内部实现
     def _build_menu(self):
-        """构造右键菜单。
-
-        - 隐藏的 default 项：左键单击触发第一个 default=True 的项（切换窗口）；
-        - 显示/隐藏主窗口、分隔线、退出为常规项；extra 项追加在退出之前。
-        """
+        """构造右键菜单：隐藏的 default 项承接左键单击（切换窗口），其余为常规项。"""
         return Menu(
             MenuItem("", lambda icon, item: self._fire(self._on_toggle),
                      default=True, visible=False),
             MenuItem("显示主窗口", lambda icon, item: self._fire(self._on_show)),
             MenuItem("隐藏主窗口", lambda icon, item: self._fire(self._on_hide)),
             Menu.SEPARATOR,
-            *(self._extra_items or []),
             MenuItem("退出程序", lambda icon, item: self._fire(self._on_quit)),
         )
 

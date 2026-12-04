@@ -49,7 +49,6 @@ class AppState:
     # ---- 引擎状态 ----
     engine_ok: bool = True
     engine_msg: str = ""
-    index_ready: bool = True
     engine_version: str = ""
 
     # ---- 选中（集合变更时整体替换以触发重绘） ----

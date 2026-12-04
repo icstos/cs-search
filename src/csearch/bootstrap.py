@@ -189,7 +189,7 @@ def _Root():
             async def _wait() -> None:
                 # 在后台线程等待，避免阻塞事件循环（预热本身也是线程里跑的）
                 await asyncio.to_thread(preload.wait)
-                set_ready(True)  # 无论成功失败都放行，错误留给 App 自己呈现
+                set_ready(True)  # 预热异常已在守护线程回溯，闸门照常放行
 
             task = asyncio.create_task(_wait())
             return lambda: task.cancel()

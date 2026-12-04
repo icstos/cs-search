@@ -30,6 +30,17 @@ def _user32():
     return ctypes.windll.user32
 
 
+def _activate_hwnd(user32, hwnd: int, *, restore: bool = False) -> None:
+    """把窗口带到前台：先模拟 Alt 键打破 Windows 前台锁定，最小化可先还原。"""
+    user32.keybd_event(_VK_MENU, 0, 0, 0)  # Alt down
+    user32.keybd_event(_VK_MENU, 0, 2, 0)  # Alt up
+    handle = ctypes.c_void_p(hwnd)  # 句柄必须走指针宽度，避免默认 c_int 截断
+    if restore and user32.IsIconic(handle):
+        user32.ShowWindow(handle, _SW_RESTORE)
+    user32.SetForegroundWindow(handle)
+    user32.BringWindowToTop(handle)
+
+
 class _MonitorInfo(ctypes.Structure):
     """MONITORINFO（ctypes.wintypes 未内置）。"""
 
@@ -122,16 +133,9 @@ class Win32Screen:
         return found
 
     def force_foreground_hwnd(self, hwnd: int) -> None:
-        """把指定窗口带到前台：先模拟 Alt 键打破 Windows 前台锁定，最小化则先还原。"""
+        """把指定窗口带到前台（最小化则先还原）。"""
         try:
-            user32 = _user32()
-            user32.keybd_event(_VK_MENU, 0, 0, 0)  # Alt down
-            user32.keybd_event(_VK_MENU, 0, 2, 0)  # Alt up
-            handle = ctypes.c_void_p(hwnd)
-            if user32.IsIconic(handle):
-                user32.ShowWindow(handle, _SW_RESTORE)
-            user32.SetForegroundWindow(handle)
-            user32.BringWindowToTop(handle)
+            _activate_hwnd(_user32(), hwnd, restore=True)
         except Exception:  # noqa: BLE001
             pass
 
@@ -155,12 +159,9 @@ class Win32Screen:
         try:
             user32 = _user32()
             hwnd = user32.FindWindowW(None, title)
-            if not hwnd:
-                return
-            user32.keybd_event(_VK_MENU, 0, 0, 0)
-            user32.keybd_event(_VK_MENU, 0, 2, 0)
-            user32.SetForegroundWindow(hwnd)
-            user32.SetFocus(hwnd)
+            if hwnd:
+                _activate_hwnd(user32, hwnd)
+                user32.SetFocus(ctypes.c_void_p(hwnd))
         except Exception:  # noqa: BLE001
             pass
 

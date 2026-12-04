@@ -101,10 +101,6 @@ def hairline(color: str = BORDER) -> ui.BorderSide:
     return ui.BorderSide(1, color)
 
 
-def top_border(color: str = BORDER) -> ui.Border:
-    return ui.Border(top=hairline(color))
-
-
 def bottom_border(color: str = BORDER) -> ui.Border:
     return ui.Border(bottom=hairline(color))
 
@@ -191,6 +187,5 @@ __all__ = [
     "radius_all",
     "success",
     "sym_padding",
-    "top_border",
     "warning",
 ]

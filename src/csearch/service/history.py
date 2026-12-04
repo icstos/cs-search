@@ -14,9 +14,6 @@ class HistoryService:
     def __init__(self, repo: RunHistory) -> None:
         self._repo = repo
 
-    async def init(self) -> None:
-        await asyncio.to_thread(self._repo.init_db)
-
     def init_blocking(self) -> None:
         """后台线程内直接建表（供启动装配使用）。"""
         self._repo.init_db()

@@ -79,7 +79,7 @@ class JsonConfigStore:
             window=geo,
             hotkey=hotkey,
             start_hidden=bool(raw.get("start_hidden", False)),
-            # 非法值（手改配置 / 旧版本残留）一律退回跟随系统，不让界面卡在未知模式
+            # 非法值（手改配置）一律退回跟随系统，不让界面卡在未知模式
             theme=theme if theme in THEME_MODES else DEFAULT_THEME,
         )
 

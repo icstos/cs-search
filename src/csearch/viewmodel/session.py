@@ -36,7 +36,6 @@ class SessionViewModel:
         status = await self._s.session.start_background()
         self.state.engine_ok = status.available
         self.state.engine_msg = status.message
-        self.state.index_ready = status.index_ready
         self.state.engine_version = self._s.search.version
         self.state.bookmarks = self._s.bookmarks.load()
         self.state.theme_mode = self._s.config.load().theme

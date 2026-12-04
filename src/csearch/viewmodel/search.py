@@ -43,6 +43,24 @@ def _row_key(row: ResultItem) -> tuple:
     return (row.full_path, row.mtime, row.size, row.is_folder, row.run_count)
 
 
+def _selection_paths(
+    rows: list[ResultItem], selected: set[int], anchor: int
+) -> tuple[set[str], str | None]:
+    """索引式选中 → 路径式：结果集重排后仍能认出原来选中的是哪些文件。"""
+    paths = {rows[i].full_path for i in selected if i < len(rows)}
+    target = rows[anchor].full_path if 0 <= anchor < len(rows) else None
+    return paths, target
+
+
+def _restore_selection(
+    rows: list[ResultItem], paths: set[str], anchor_path: str | None
+) -> tuple[set[int], int]:
+    """按完整路径把选中/锚点落回新序列（行号会因插入/删除整体偏移）。"""
+    located = {i for i, row in enumerate(rows) if row.full_path in paths}
+    anchor = next((i for i, row in enumerate(rows) if row.full_path == anchor_path), -1)
+    return located, anchor
+
+
 class SearchViewModel:
     """搜索流程编排（防抖 → 分页 → 分片落地 → 增量加载 → 外部变更同步）。"""
 
@@ -129,7 +147,6 @@ class SearchViewModel:
             status = await self._s.search.check_status()
             self.state.engine_ok = status.available
             self.state.engine_msg = status.message
-            self.state.index_ready = status.index_ready
             if not status.available:
                 self.state.searching = False
                 self._s.toast(status.message)
@@ -177,17 +194,9 @@ class SearchViewModel:
         if self.state.seq != seq:
             return  # 输入已变化：过期结果静默丢弃
 
-        # 保留选中：以「完整路径」而非行号迁移 —— 重查期间结果集可能因外部增删而整体
-        # 位移，按行号迁移会把选中落到另一个文件上。
-        prev = {
-            self.state.results[i].full_path
-            for i in self.state.selected
-            if i < len(self.state.results)
-        }
-        prev_anchor = (
-            self.state.results[self.state.anchor].full_path
-            if 0 <= self.state.anchor < len(self.state.results)
-            else None
+        # 重查期间结果集可能因外部增删整体位移，选中必须先转成路径再迁移
+        prev, prev_anchor = _selection_paths(
+            self.state.results, self.state.selected, self.state.anchor
         )
         rows = outcome.rows
         self.state.total = outcome.total
@@ -213,11 +222,8 @@ class SearchViewModel:
         if self.state.seq != seq:
             return
         if keep_selection:
-            self.state.selected = {
-                i for i, r in enumerate(rows) if r.full_path in prev
-            }
-            self.state.anchor = next(
-                (i for i, r in enumerate(rows) if r.full_path == prev_anchor), -1
+            self.state.selected, self.state.anchor = _restore_selection(
+                rows, prev, prev_anchor
             )
         else:
             self.state.selected, self.state.anchor = set(), -1
@@ -366,7 +372,6 @@ class SearchViewModel:
         self._apply_changes(self.state.results, outcome)
         self._remember(outcome.rows, outcome.total)
 
-
     async def sync_refresh(self) -> None:
         """立即原地同步一次（本程序自己删文件后补偿，或需要主动对齐时调用）。"""
         if not self._sync_ready():
@@ -414,21 +419,11 @@ class SearchViewModel:
         total_changed = outcome.total != self.state.total
 
         if rows_changed:
-            selected = {
-                old[i].full_path for i in self.state.selected if i < len(old)
-            }
-            anchor = (
-                old[self.state.anchor].full_path
-                if 0 <= self.state.anchor < len(old)
-                else None
+            selected, anchor = _selection_paths(
+                old, self.state.selected, self.state.anchor
             )
             # 先算好再整体赋值：中间态不对外可见，避免渲染到「新结果 + 旧选中」
-            new_selected = {
-                i for i, r in enumerate(merged) if r.full_path in selected
-            }
-            new_anchor = next(
-                (i for i, r in enumerate(merged) if r.full_path == anchor), -1
-            )
+            new_selected, new_anchor = _restore_selection(merged, selected, anchor)
             self.state.results = merged
             self.state.selected = new_selected
             self.state.anchor = new_anchor

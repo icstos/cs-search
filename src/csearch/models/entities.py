@@ -42,7 +42,6 @@ class EngineStatus:
 
     available: bool
     message: str = ""
-    index_ready: bool = False
 
 
 @dataclass

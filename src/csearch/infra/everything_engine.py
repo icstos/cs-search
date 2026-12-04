@@ -150,7 +150,6 @@ class EverythingEngine:
         d.Everything_GetNumResults.restype = ctypes.c_int
         d.Everything_GetTotResults.restype = ctypes.c_int
         d.Everything_GetLastError.restype = ctypes.c_int
-        d.Everything_IsDBLoaded.restype = ctypes.c_bool
         d.Everything_GetResultFileNameW.argtypes = [ctypes.c_int]
         d.Everything_GetResultFileNameW.restype = ctypes.c_wchar_p
         d.Everything_GetResultPathW.argtypes = [ctypes.c_int]
@@ -182,9 +181,9 @@ class EverythingEngine:
         return self._err_msg
 
     def check_status(self) -> EngineStatus:
-        """检测 Everything 服务：返回可用性、提示信息与索引是否已加载。"""
+        """检测 Everything 服务：返回可用性与提示信息。"""
         if not self._available:
-            return EngineStatus(False, self._err_msg, False)
+            return EngineStatus(False, self._err_msg)
         try:
             self._ensure_ready()
             with self._lock:
@@ -202,17 +201,15 @@ class EverythingEngine:
 
                 threading.Thread(target=_probe, daemon=True).start()
                 if not done.wait(timeout=10):
-                    return EngineStatus(False, "Everything 响应超时，请稍后重试", False)
+                    return EngineStatus(False, "Everything 响应超时，请稍后重试")
                 if not ok_box[0]:
                     err = int(self._dll.Everything_GetLastError())
                     if err == _ERR_IPC:
-                        return EngineStatus(
-                            False, "未检测到 Everything 服务，请先启动 Everything", False
-                        )
-                    return EngineStatus(False, f"Everything 查询失败（错误码 {err}）", False)
-                return EngineStatus(True, "", bool(self._dll.Everything_IsDBLoaded()))
+                        return EngineStatus(False, "未检测到 Everything 服务，请先启动 Everything")
+                    return EngineStatus(False, f"Everything 查询失败（错误码 {err}）")
+                return EngineStatus(True, "")
         except Exception as e:  # noqa: BLE001
-            return EngineStatus(False, f"Everything 检测异常: {e}", False)
+            return EngineStatus(False, f"Everything 检测异常: {e}")
 
     # ------------------------------------------------------------------ 查询构建
     @staticmethod
