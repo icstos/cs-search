@@ -62,20 +62,20 @@ class SessionViewModel:
         self.state.engine_count = status.count
 
     async def watch_index(self) -> None:
-        """轮询索引构建进度；就绪的那一刻补一次搜索（用户可能已经输入了关键词）。"""
+        """轮询索引构建进度；就绪的那一刻补一次搜索。
+
+        注意必须**无条件**补一次：索引就绪前那次查询会被内核以「尚未就绪」直接跳过
+        （不报错），此时搜索框可能是空的 —— 只给「有输入才搜」补一次的话，空搜索框
+        会永远停在「共 0 个结果」。首次全量建库要几秒，这个空窗一定会被用户看到。
+        """
         was_ready = self.state.engine_ready
-        searched = False
         while not self.state.quitting:
             await asyncio.sleep(INDEX_STATUS_TICK_MS / 1000)
             status = await self._s.search.check_status()
             self.apply_engine_status(status)
             if status.ready and not was_ready:
                 self._s.toast("索引已就绪，开始搜索")
-            if status.ready and not searched and self.state.query.strip():
-                searched = True
                 asyncio.create_task(self._ctx.search.run_search())
-            if status.ready:
-                searched = True
             was_ready = status.ready
 
     # ------------------------------------------------------------------ 事件桥

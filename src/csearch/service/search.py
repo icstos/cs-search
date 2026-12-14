@@ -1,6 +1,6 @@
 """搜索服务：编排「条件构建 → 分页检索 → 运行次数回填」的完整流程。
 
-只依赖 ``SearchEngine`` / ``RunHistory`` 两个抽象端口，不感知 pnqi / FTS5 / SQLite
+只依赖 ``SearchEngine`` / ``RunHistory`` 两个抽象端口，不感知 MFT / USN / 二进制索引
 的存在。
 """
 

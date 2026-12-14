@@ -41,32 +41,20 @@ def is_valid_hotkey(combo: str) -> bool:
 PAGE_SIZE = 200  # 每页加载条数
 MAX_LOADED = 5000  # 单会话最大加载量
 DEBOUNCE_MS = 120  # 输入防抖毫秒数（索引端首屏 <5ms，防抖是主要感知延迟）
-# FTS5 trigram 至少需要 3 个字符才有索引项；更短的关键词走名称序扫描兜底。
-FTS_MIN_TOKEN = 3
-# 排序查询的路径选择：命中稠密时「按排序索引顺序扫、命中即停」比「物化全部命中
-# 再排序」快两个数量级；命中稀疏时顺序扫要走过大量不匹配的行，排序命中集更便宜。
-# 判据是「预计要扫过的索引行数」与「命中数」的比值 —— 按索引扫一行和排序一行的
-# 单价接近，所以扫描量超过命中数的这个倍数就退回排序。见 search_store._sorted_page。
-ORDERED_SCAN_SLACK = 2.0
 
 # --------------------------------------------------------------------- NTFS 索引
-# 索引分两层（改前先读 src/csearch/infra/search_store.py 顶部说明）：
-#   1) 源索引：py-ntfs-quick-index 在卷根 `<盘>:\pnqi.index.sqlite` 用 MFT 建、USN 增量；
-#   2) 检索库：本应用在 %LOCALAPPDATA%/CSearch/index 下维护的 FTS5 派生库。
-# 检索库可脱离源索引独立读取（无需管理员），因此只读模式也能极速搜索。
-PNQI_INDEX_NAME = "pnqi.index.sqlite"
-SEARCH_INDEX_NAME = "search_index.sqlite"
-SEARCH_INDEX_SCHEMA = 2
-# 名称序 rank 的间隙：新文件插入时取前后中点，65536 个间隙足够日常使用；
-# 用尽时只在本地区间内重排（见 search_store._rebalance）。
-RANK_GAP = 65536
+# 每个卷一份纯二进制索引：<盘符>_<卷序列号>.csidx（同目录还有 .cstate 存 USN 游标）。
+# 索引只存「FRN + 父 FRN + 名字 + 属性」，完整路径全靠 FRN 父子关系实时拼接。
+INDEX_FILE_SUFFIX = ".csidx"
 
 
-def default_search_index_dir() -> str:
-    """检索库目录（不依赖 UI / 平台模块，便于测试覆盖）。"""
+def default_index_dir() -> str:
+    """索引目录（不依赖 UI / 平台模块，便于测试覆盖）。"""
     import os
 
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(
+        os.path.expanduser("~"), "AppData", "Local"
+    )
     return os.path.join(base, "CSearch", "index")
 # 结果落地分片大小 / 批间让出秒数。
 # 每新增一行控件，flet 都要为它及其子树做一次注册（_configure_dataclass），实测约
@@ -77,10 +65,10 @@ RESULT_CHUNK = 100  # 结果落地分片大小：批间让出事件循环，输�
 CHUNK_RENDER_GAP = 0.01  # 分片之间让出的秒数
 
 # --------------------------------------------------------------------- 外部变更同步
-# 索引内核是我们自己的一条流水线（pnqi 的 USN 增量 → 检索库同步），因此不再需要
-# 上一版「两级查询探针」：内核每次真正应用了变更就把 generation +1，viewmodel 只在
-# generation 变化时重查一页并原地补丁，空闲时零查询开销。
-INDEX_REFRESH_TICK_MS = 800  # 源索引 USN 增量节拍
+# 索引内核是我们自己的一条流水线（$MFT 全量 + USN 增量），因此不需要「查询探针」：
+# 内核每次真正应用了变更就把 generation +1，viewmodel 只在 generation 变化时重查
+# 一页并原地补丁，空闲时零查询开销。
+INDEX_REFRESH_TICK_MS = 800  # USN 增量节拍
 INDEX_STATUS_TICK_MS = 600  # 索引构建进度的轮询节拍（UI 侧）
 SYNC_TICK_MS = 500  # viewmodel 检查 generation 的节拍
 

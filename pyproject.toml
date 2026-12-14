@@ -1,12 +1,12 @@
 [project]
 name = "cs-search"
-version = "3.0.0"
-description = "CSearch - 基于 NTFS 索引的极速文件搜索（ui 声明式，Windows）"
+version = "4.0.0"
+description = "CSearch - 自研 MFT + FRN 树索引的极速文件搜索（ui 声明式，Windows）"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "cs-ui>=0.2.0",
-    "py-ntfs-quick-index>=0.1.13",
+    "dissect.ntfs>=3.16",
     "pynput>=1.7",
     "pystray>=0.19.5",
     "pillow>=10.0",

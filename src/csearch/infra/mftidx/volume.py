@@ -1,0 +1,1142 @@
+"""内存索引：名称序数组 + 二分前缀/精确 + 子串扫描 + FRN 路径实时拼接。
+
+数据结构为什么长这样（改前先读，所有取舍都为了「毫秒级 + 增量友好」）：
+
+* **槽位（slot）** 是追加式物理编号：FRN / 父 FRN / 体积 / 时间 / 属性 / 名字都按槽位
+  存，新条目只追加、从不搬家；删除只把槽位标死（``_dead``）。这样 USN 增量永远是
+  O(log n) 定位 + O(1) 写入，不需要搬动 28MB 的名字区，也不存在「删一个要改后面
+  一百万个偏移」的坑。
+* **名称序** 单独一个 ``_order`` 数组（槽位号，按 casefold 后的名字排序）：前缀/精确
+  搜索直接在它上面 ``bisect``；翻页按名称序就是顺序取。
+* **完全不存在完整路径**：路径由「父 FRN → ``_dirs`` 字典」逐级上溯实时拼出来，
+  只对真正要显示的那一页（200 条）计算，1.2M 条目也不会为路径花一个字节。
+
+并发：后台增量线程与查询线程共享同一份数据，所有读写都在 ``_lock`` 下进行
+（查询是纯内存操作，持锁时间 1~20ms 量级）。
+"""
+
+from __future__ import annotations
+
+import bisect
+import datetime as dt
+import re
+import threading
+from array import array
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+
+from csearch.infra.mftidx import binfmt
+from csearch.infra.mftidx.codec import MINUTE_BITS
+from csearch.infra.mftidx.mft import FLAG_DIR, MftScan
+from csearch.models.constants import CATEGORY_EXTS
+from csearch.models.entities import QuerySpec
+
+#: 分类位：7 个扩展名分类各占一位（1..0x40），文件夹占最高位（0x80）。
+#: 必须压在一个字节里 —— 每条目只存 1 字节分类位图，分类过滤才是 O(1)。
+CATEGORY_BITS: dict[str, int] = {
+    name: 1 << i for i, name in enumerate(k for k in CATEGORY_EXTS if k != "folder")
+}
+CAT_FOLDER = 0x80
+CAT_ALL = 0xFF
+
+#: 小写扩展名（bytes）→ 分类位图。加载 120 万条目时每条都算一次分类，用字典查比
+#: 「解码 + casefold + 遍历扩展名集合」快一个量级。
+_EXT_BITS: dict[bytes, int] = {}
+for _cat, _exts in CATEGORY_EXTS.items():
+    _bit = CATEGORY_BITS.get(_cat, 0)
+    for _ext in _exts:
+        _raw = _ext.encode("utf-8")
+        _EXT_BITS[_raw] = _EXT_BITS.get(_raw, 0) | _bit
+
+#: 「按名字排序命中集」与「扫一遍名称序打表」的切换阈值。
+#: 1.2M 条目实测：5.5 万命中，前者 11ms、后者 42ms；命中占全库 1/5 以上时打表更省。
+_SORT_HITS_LIMIT = 200_000
+
+#: 大小过滤区间（字节）
+_SIZE_RANGES: dict[str, tuple[int, int | None]] = {
+    "lt1mb": (0, 1 << 20),
+    "1mb-100mb": (1 << 20, 100 << 20),
+    "100mb-1gb": (100 << 20, 1 << 30),
+    "gt1gb": (1 << 30, None),
+}
+
+ProgressFn = Callable[[str, int, int | None, str], None]
+
+
+@dataclass(frozen=True)
+class Token:
+    """一个查询片段（空格分隔后的最小单位）。
+
+    ``kind``：
+    - ``sub``    —— 子串匹配（默认）
+    - ``prefix`` —— 前缀匹配（``abc*``）
+    - ``exact``  —— 精确匹配（``"abc.pdf"`` 带引号）
+    """
+
+    kind: str
+    text: str
+    folded: bytes
+
+
+@dataclass(frozen=True)
+class VolumeRow:
+    """一条命中结果的原始字段（格式化交给引擎层，索引不掺展示逻辑）。"""
+
+    name: str
+    dir: str
+    size: int
+    mtime_code: int
+    is_dir: bool
+    ext: str
+
+
+def parse_tokens(keyword: str) -> list[Token]:
+    """把搜索框文本拆成查询片段。
+
+    语义（与 Everything 的习惯一致）：空格分隔 = AND；``abc*`` = 前缀；双引号 =
+    精确（**引号内的空格不切分**，所以带空格的文件名也能精确搜）；其余一律子串。
+
+    Args:
+        keyword: 用户输入。
+
+    Returns:
+        :class:`Token` 列表；空输入返回空列表。
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    for ch in keyword:
+        if ch == '"':
+            in_quote = not in_quote
+            buf.append(ch)
+        elif ch.isspace() and not in_quote:
+            if buf:
+                parts.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+
+    tokens: list[Token] = []
+    for raw in parts:
+        kind = "sub"
+        text = raw
+        if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+            kind, text = "exact", raw[1:-1]
+        elif raw.endswith("*"):
+            kind, text = "prefix", raw.rstrip("*")
+        if not text:
+            continue
+        tokens.append(
+            Token(kind, text, text.casefold().encode("utf-8", "replace"))
+        )
+    return tokens
+
+
+def fold_name(raw: bytes) -> bytes:
+    """把名字折叠成「大小写不敏感」的字节串（排序键 / 二分 / 子串扫描共用）。
+
+    纯 ASCII 名字（Windows 上绝大多数）直接用 ``bytes.lower()``（C 层实现），
+    只有含非 ASCII 字符时才走 ``str.casefold()``。1.2M 条目实测：全走 str 路径
+    要 1.2s，加这条快路后 0.5s。
+
+    Args:
+        raw: UTF-8 名字原始字节。
+
+    Returns:
+        折叠后的 UTF-8 字节串（长度可能与原始不同，如 ``ß`` → ``ss``）。
+    """
+    if raw.isascii():
+        return raw.lower()
+    return raw.decode("utf-8", "replace").casefold().encode("utf-8", "replace")
+
+
+def _ext_of(name: str) -> str:
+    """取文件名的小写扩展名（含点）；没有扩展名返回空串。"""
+    dot = name.rfind(".")
+    if dot <= 0:
+        return ""
+    return name[dot:].casefold()
+
+
+class _Names:
+    """按名称序随机访问名字的只读视图，供 ``bisect`` 使用。
+
+    实现 ``__len__`` / ``__getitem__`` 即可被标准库 ``bisect`` 直接二分；
+    ``__getitem__`` 返回 **casefold 后的字节串**，与写入时的排序键一致。
+    """
+
+    __slots__ = ("_fold", "_len", "_off", "_order")
+
+    def __init__(self, fold: bytearray, off: array, length: array, order: array) -> None:
+        self._fold = fold
+        self._off = off
+        self._len = length
+        self._order = order
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    def __getitem__(self, i: int) -> bytes:
+        slot = self._order[i]
+        start = self._off[slot]
+        return bytes(self._fold[start : start + self._len[slot]])
+
+
+class VolumeIndex:
+    """单个卷的内存索引：构建 / 加载 / 查询 / 增删改 / 落盘。"""
+
+    def __init__(self, root: str) -> None:
+        """初始化空索引。
+
+        Args:
+            root: 卷根（``"C:\\\\"``），用于拼接路径前缀。
+        """
+        self.root = root
+        self.serial = 0
+        self.journal_id = 0
+        self.next_usn = 0
+        self._lock = threading.RLock()
+        # ---- 槽位数组（追加式）
+        self._frn = array("I")
+        self._parent = array("I")
+        self._size = array("I")
+        self._size_ext: dict[int, int] = {}
+        self._mtime = array("I")
+        self._flags = bytearray()
+        self._cat = bytearray()
+        self._dead = bytearray()
+        self._name = bytearray()
+        self._name_off = array("I")
+        self._name_len = array("H")
+        self._fold = bytearray()
+        self._fold_off = array("I")
+        self._fold_len = array("H")
+        # ---- 名称序 + 目录树
+        self._order = array("I")
+        self._dirs: dict[int, tuple[int, str]] = {}
+        self._paths: dict[int, str] = {}
+        self._perm: dict[tuple[str, bool], array] = {}
+        self._dead_count = 0
+        #: 内容版本号：任何增删改 +1，用于失效「命中集缓存」与排序缓存
+        self._version = 0
+        self._match_cache: dict[tuple, array | None] = {}
+        #: (命中集 id, 列, 方向, 版本) → 命中集的全序数组（翻页 / 滚动复用）
+        self._page_cache: dict[tuple, array] = {}
+
+    # ================================================================== 只读属性
+    @property
+    def count(self) -> int:
+        """当前可见条目数（不含已删除但尚未压缩的槽位）。"""
+        return len(self._order)
+
+    @property
+    def needs_compaction(self) -> bool:
+        """是否需要重建（残留槽位过多会拖慢内存与扫描）。"""
+        extra = len(self._frn) - len(self._order)
+        return extra > 4096 and extra > len(self._order) * 0.1
+
+    # ================================================================== 构建
+    @classmethod
+    def from_scan(
+        cls,
+        root: str,
+        scan: MftScan,
+        *,
+        serial: int,
+        journal_id: int,
+        next_usn: int,
+        progress: ProgressFn | None = None,
+    ) -> VolumeIndex:
+        """用一次 MFT 扫描结果构建索引（按 casefold 名字排序）。
+
+        Args:
+            root: 卷根。
+            scan: :meth:`mft.scan_volume` 的产物。
+            serial: 卷序列号（用于校验索引文件与卷是否匹配）。
+            journal_id: USN 日志 id。
+            next_usn: 扫描时刻的 USN 游标（之后从这里增量）。
+            progress: 进度回调。
+
+        Returns:
+            构建好的索引（槽位编号即名称序）。
+
+        Raises:
+            ValueError: 扫描结果内部长度不一致。
+        """
+        index = cls(root)
+        index.serial = serial
+        index.journal_id = journal_id
+        index.next_usn = next_usn
+        total = len(scan)
+        if not (len(scan.frn) == len(scan.parent) == len(scan.size) == total):
+            raise ValueError("MFT 扫描结果长度不一致")
+
+        if progress is not None:
+            progress("sort", 0, total, f"按文件名排序 {total:,} 条")
+        order = sorted(
+            range(total), key=lambda i: fold_name(scan.names[i].encode("utf-8", "replace"))
+        )
+
+        name, fold = index._name, index._fold
+        for pos, src in enumerate(order):
+            name_text = scan.names[src].encode("utf-8", "replace")
+            fold_text = fold_name(name_text)
+            index._append_slot(
+                frn=scan.frn[src],
+                parent=scan.parent[src],
+                size=scan.size[src],
+                mtime_code=scan.mtime[src],
+                flags=scan.flags[src],
+                name_bytes=name_text,
+                fold_bytes=fold_text,
+            )
+            if progress is not None and pos and pos % 200_000 == 0:
+                progress("write", pos, total, f"写入条目 {pos:,} / {total:,}")
+        index._order = array("I", range(total))
+        index._build_dirs()
+        del name, fold
+        if progress is not None:
+            progress("write", total, total, f"索引就绪：{total:,} 条")
+        return index
+
+    @classmethod
+    def from_payload(
+        cls, root: str, payload: binfmt.IndexPayload, *, progress: ProgressFn | None = None
+    ) -> VolumeIndex:
+        """从读盘的二进制区段还原索引（名字按块解码）。
+
+        Args:
+            root: 卷根。
+            payload: :func:`binfmt.load` 的结果。
+            progress: 进度回调。
+
+        Returns:
+            还原好的索引。
+
+        Raises:
+            ValueError: 名字区段损坏（解码越界）。
+        """
+        index = cls(root)
+        index.serial = payload.serial
+        index.journal_id = payload.journal_id
+        index.next_usn = payload.next_usn
+        total = payload.entry_count
+        step = 100_000
+        for pos, raw in enumerate(binfmt.iter_names(payload)):
+            index._append_slot(
+                frn=payload.frn[pos],
+                parent=payload.parent[pos],
+                size=payload.size_ext.get(pos, payload.size[pos]),
+                mtime_code=payload.mtime[pos],
+                flags=payload.flags[pos],
+                name_bytes=raw,
+                fold_bytes=fold_name(raw),
+                size_u32=payload.size[pos],
+            )
+            if progress is not None and pos and pos % step == 0:
+                progress("load", pos, total, f"加载索引 {pos:,} / {total:,} 条")
+        index._order = array("I", range(len(index._frn)))
+        index._build_dirs()
+        if progress is not None:
+            progress("load", total, total, f"索引加载完成：{total:,} 条")
+        return index
+
+    def _append_slot(
+        self,
+        *,
+        frn: int,
+        parent: int,
+        size: int,
+        mtime_code: int,
+        flags: int,
+        name_bytes: bytes,
+        fold_bytes: bytes,
+        size_u32: int | None = None,
+    ) -> int:
+        """追加一个槽位（内部使用，不做排序）。
+
+        Args:
+            frn: 文件引用号（记录号）。
+            parent: 父目录 FRN。
+            size: 体积（字节）。
+            mtime_code: 27 位日期码。
+            flags: 属性位（bit0 = 目录）。
+            name_bytes: 原始名字（UTF-8）。
+            fold_bytes: casefold 后的名字（UTF-8），排序键。
+            size_u32: 已压缩好的体积（读盘时直接给，避免重复计算）。
+
+        Returns:
+            新槽位号。
+        """
+        slot = len(self._frn)
+        self._frn.append(frn & 0xFFFFFFFF)
+        self._parent.append(parent & 0xFFFFFFFF)
+        if size_u32 is None:
+            if size >= binfmt.SIZE_MAX:
+                self._size.append(binfmt.SIZE_MAX)
+                self._size_ext[slot] = size
+            else:
+                self._size.append(size)
+        else:
+            self._size.append(size_u32)
+            if size_u32 == binfmt.SIZE_MAX:
+                self._size_ext[slot] = size
+        self._mtime.append(mtime_code & 0xFFFFFFFF)
+        self._flags.append(flags)
+        self._cat.append(self._category_bits(name_bytes, flags))
+        self._dead.append(0)
+        self._name_off.append(len(self._name))
+        self._name_len.append(len(name_bytes))
+        self._name += name_bytes
+        self._fold_off.append(len(self._fold))
+        self._fold_len.append(len(fold_bytes))
+        self._fold += fold_bytes
+        return slot
+
+    @staticmethod
+    def _category_bits(name_bytes: bytes, flags: int) -> int:
+        """计算条目的分类位图（供分类过滤 O(1) 判定）。"""
+        if flags & FLAG_DIR:
+            return CAT_FOLDER
+        dot = name_bytes.rfind(b".")
+        if dot <= 0:
+            return 0
+        return _EXT_BITS.get(name_bytes[dot:].lower(), 0)
+
+    def _build_dirs(self) -> None:
+        """建立「目录 FRN → (父 FRN, 名字)」映射（路径拼接的唯一依据）。"""
+        dirs: dict[int, tuple[int, str]] = {}
+        flags = self._flags
+        frn = self._frn
+        parent = self._parent
+        name = self._name
+        off = self._name_off
+        length = self._name_len
+        for slot in range(len(flags)):
+            if not flags[slot] & FLAG_DIR or self._dead[slot]:
+                continue
+            start = off[slot]
+            label = name[start : start + length[slot]].decode("utf-8", "replace")
+            dirs[frn[slot]] = (parent[slot], label)
+        self._dirs = dirs
+        self._paths.clear()
+
+    # ================================================================== 落盘
+    def to_payload(self) -> tuple[binfmt.IndexPayload, list[bytes]]:
+        """把当前状态压成待写盘的区段（已删除槽位在这里被剔除）。
+
+        Returns:
+            ``(payload, names)``：``names`` 是按名称序排列的原始名字（UTF-8）。
+        """
+        with self._lock:
+            payload = binfmt.IndexPayload(
+                serial=self.serial,
+                journal_id=self.journal_id,
+                next_usn=self.next_usn,
+                entry_count=len(self._order),
+            )
+            names: list[bytes] = []
+            for slot in self._order:
+                payload.frn.append(self._frn[slot])
+                payload.parent.append(self._parent[slot])
+                payload.size.append(self._size[slot])
+                payload.mtime.append(self._mtime[slot])
+                payload.flags.append(self._flags[slot])
+                start = self._name_off[slot]
+                raw = bytes(self._name[start : start + self._name_len[slot]])
+                names.append(raw)
+                if self._size[slot] == binfmt.SIZE_MAX and slot in self._size_ext:
+                    payload.size_ext[len(names) - 1] = self._size_ext[slot]
+            return payload, names
+
+    def save(self, path: str) -> int:
+        """把索引写成二进制文件。
+
+        Args:
+            path: 目标路径。
+
+        Returns:
+            写入字节数。
+
+        Raises:
+            OSError: 目录不可写 / 磁盘满。
+        """
+        payload, names = self.to_payload()
+        written = binfmt.save(path, payload, names)
+        with self._lock:
+            self._dead_count = 0
+        return written
+
+    # ================================================================== 查询
+    def match(self, spec: QuerySpec, now_seconds: float) -> array | None:
+        """按查询条件筛出命中槽位（**按名称序升序**）。
+
+        Args:
+            spec: 查询条件（关键词 / 分类 / 时间 / 大小 / 正则）。
+            now_seconds: 当前时间戳（时间过滤「今天 / 本周 / 本月 / 本年」的基准）。
+
+        Returns:
+            命中槽位数组；``None`` 表示「全部条目都命中」（避免物化 120 万项）。
+        """
+        with self._lock:
+            key = (
+                spec.keyword,
+                spec.category,
+                spec.time_range,
+                spec.size_range,
+                spec.regex,
+                self._version,
+            )
+            if key in self._match_cache:
+                return self._match_cache[key]
+            if spec.regex:
+                hits = self._regex_hits(spec.keyword)
+            else:
+                tokens = parse_tokens(spec.keyword)
+                hits = self._token_hits(tokens) if tokens else None
+            result = self._apply_filters(hits, spec, now_seconds)
+            # 只留最近一次：翻页 / 重绘会连续问同一个 spec，命中集不必重算
+            self._match_cache.clear()
+            self._match_cache[key] = result
+            return result
+
+    def _name_slice(self, slot: int) -> bytes:
+        start = self._fold_off[slot]
+        return bytes(self._fold[start : start + self._fold_len[slot]])
+
+    def _token_hits(self, tokens: list[Token]) -> array:
+        """多片段 AND：先取最窄的一个，再逐个过滤。"""
+        ranked = sorted(
+            tokens, key=lambda t: (t.kind == "sub", -len(t.folded))
+        )
+        first = ranked[0]
+        if first.kind == "prefix":
+            hits = self._hits_prefix(first.folded)
+        elif first.kind == "exact":
+            hits = self._hits_exact(first.folded)
+        else:
+            hits = self._hits_substring(first.folded)
+        for token in ranked[1:]:
+            if not hits:
+                break
+            hits = self._filter_token(hits, token)
+        return hits
+
+    def _hits_substring(self, needle: bytes) -> array:
+        """子串匹配：在折叠名字区做 C 层 ``find``，命中位置映射回槽位。
+
+        名字区「按槽位追加写」，槽位号与字节位置同向；用 ``bisect``（C 层二分）把命中
+        位置映射回槽位，每条命中约 0.6µs。同一名字里多次出现只算一条，残留槽位跳过。
+        """
+        if not needle:
+            return array("I")
+        fold = self._fold
+        off = self._fold_off
+        length = self._fold_len
+        dead = self._dead
+        has_dead = self._dead_count > 0
+        hits = array("I")
+        bisect_right = bisect.bisect_right
+        pos = fold.find(needle)
+        while pos >= 0:
+            slot = bisect_right(off, pos) - 1
+            end = off[slot] + length[slot]
+            if pos + len(needle) <= end and not (has_dead and dead[slot]):
+                hits.append(slot)
+            pos = fold.find(needle, end)
+        return self._in_name_order(hits)
+
+    def _hits_prefix(self, prefix: bytes) -> array:
+        """前缀匹配：名称序上二分出区间（``bisect``，约 21 次比较）。"""
+        view = _Names(self._fold, self._fold_off, self._fold_len, self._order)
+        lo = bisect.bisect_left(view, prefix)
+        hi = bisect.bisect_left(view, prefix + b"\xff", lo)
+        out = array("I")
+        for i in range(lo, hi):
+            slot = self._order[i]
+            if not self._dead[slot]:
+                out.append(slot)
+        return out
+
+    def _hits_exact(self, name: bytes) -> array:
+        """精确匹配：名称序上二分，再在等值区里挑出**完全相同**的名字。"""
+        view = _Names(self._fold, self._fold_off, self._fold_len, self._order)
+        lo = bisect.bisect_left(view, name)
+        out = array("I")
+        i = lo
+        n = len(self._order)
+        while i < n:
+            slot = self._order[i]
+            if self._name_slice(slot) != name:
+                break
+            if not self._dead[slot]:
+                out.append(slot)
+            i += 1
+        return out
+
+    def _filter_token(self, hits: array, token: Token) -> array:
+        """用另一个片段过滤已有命中集（逐条看名字，无需再扫全库）。"""
+        out = array("I")
+        text = token.folded
+        if token.kind == "exact":
+            for slot in hits:
+                if self._name_slice(slot) == text:
+                    out.append(slot)
+        elif token.kind == "prefix":
+            for slot in hits:
+                if self._name_slice(slot).startswith(text):
+                    out.append(slot)
+        else:
+            for slot in hits:
+                if text in self._name_slice(slot):
+                    out.append(slot)
+        return out
+
+    def _regex_hits(self, pattern: str) -> array:
+        """正则匹配：能提取出前导字面量时先做前缀裁剪，否则全量扫一遍。
+
+        正则作用在**原始大小写**的名字上（``re.IGNORECASE``）：用户写 ``^Report`` 时
+        期望的是「按自己写的规则匹配」，而不是先被折叠。前导字面量只接受 ASCII 安全
+        字符，且长度 ≥2 才用来裁剪，避免把正则的语义改掉。
+
+        Raises:
+            re.error: 正则语法错误（由调用方转成「查询失败」提示）。
+        """
+        compiled = re.compile(pattern.encode("utf-8", "replace"), re.IGNORECASE)
+        literal = _leading_literal(pattern)
+        candidates: Iterable[int]
+        if literal:
+            candidates = self._hits_prefix(literal.lower().encode("utf-8"))
+        else:
+            candidates = [slot for slot in self._order if not self._dead[slot]]
+        out = array("I")
+        orig = self._name
+        off = self._name_off
+        length = self._name_len
+        for slot in candidates:
+            start = off[slot]
+            if compiled.search(orig[start : start + length[slot]]):
+                out.append(slot)
+        return out
+
+    def _in_name_order(self, hits: array) -> array:
+        """把任意顺序的槽位集合整理成名称序。
+
+        命中少时直接按名字排序（每次比较一个名字，几千条只花几毫秒）；命中多时
+        扫一遍名称序打表更快（1.2M 条目约 50ms），两者取便宜的。
+        """
+        if len(hits) <= _SORT_HITS_LIMIT:
+            return array("I", sorted(hits, key=self._name_slice))
+        mask = bytearray(len(self._frn))
+        for slot in hits:
+            mask[slot] = 1
+        out = array("I")
+        for slot in self._order:
+            if mask[slot]:
+                out.append(slot)
+        return out
+
+    def _apply_filters(
+        self, hits: array | None, spec: QuerySpec, now_seconds: float
+    ) -> array | None:
+        """把分类 / 时间 / 大小条件叠加到命中集上。
+
+        循环里只做「数组下标取值 + 比较」：时间阈值预先换算成 27 位日期码（过滤精度
+        按天，比每条再算一遍「日 → 秒」便宜一个量级）；体积直接读定宽数组，只有真的
+        超过 4GiB 的条目才查溢出表。
+        """
+        cat_mask, lo_code, lo_size, hi_size = _filter_bounds(spec, now_seconds)
+        if cat_mask == CAT_ALL and not lo_code and lo_size == 0 and hi_size is None:
+            return hits
+        source: Iterable[int] = hits if hits is not None else self._order
+        out = array("I")
+        mtime = self._mtime
+        cat = self._cat
+        size = self._size
+        dead = self._dead
+        check_dead = self._dead_count > 0
+        all_cat = cat_mask == CAT_ALL
+        if hi_size is None:
+            for slot in source:
+                if check_dead and dead[slot]:
+                    continue
+                if not all_cat and not cat[slot] & cat_mask:
+                    continue
+                if lo_code and mtime[slot] < lo_code:
+                    continue
+                if lo_size and size[slot] < lo_size:
+                    continue
+                out.append(slot)
+        else:
+            for slot in source:
+                if check_dead and dead[slot]:
+                    continue
+                if not all_cat and not cat[slot] & cat_mask:
+                    continue
+                if lo_code and mtime[slot] < lo_code:
+                    continue
+                if lo_size or hi_size is not None:
+                    value = self._size_of(slot)
+                    if value < lo_size or value > hi_size:
+                        continue
+                out.append(slot)
+        return out
+
+    def _size_of(self, slot: int) -> int:
+        stored = self._size[slot]
+        if stored == binfmt.SIZE_MAX:
+            return self._size_ext.get(slot, stored)
+        return stored
+
+    # ------------------------------------------------------------------ 排序分页
+    def permutation(self, column: str, desc: bool) -> array:
+        """按某列排序的槽位序列（整库全序，缓存到下次变更）。
+
+        Args:
+            column: ``size`` / ``mtime`` / ``path``；``name`` 直接返回名称序。
+            desc: 是否降序。
+
+        Returns:
+            槽位数组（长度 = 可见条目数）。
+        """
+        with self._lock:
+            if column == "name":
+                if desc:
+                    out = array("I", self._order)
+                    out.reverse()
+                    return out
+                return self._order
+            cache_key = (column, desc)
+            cached = self._perm.get(cache_key)
+            if cached is not None:
+                return cached
+            if column in {"size", "mtime", "path"}:
+                perm = sorted(self._order, key=self._column_key(column), reverse=desc)
+            else:
+                return self._order
+            out = array("I", perm)
+            self._perm[cache_key] = out
+            return out
+
+    def _column_key(self, column: str):
+        """列 → 排序键函数（直接取数组元素，C 层调用，不在键里做任何计算）。"""
+        if column == "size":
+            return self._size_of if self._size_ext else self._size.__getitem__
+        if column == "mtime":
+            return self._mtime.__getitem__
+        if column == "path":
+            return self._dir_path_ranks().__getitem__
+        return self._name_slice
+
+    def _dir_path_ranks(self) -> array:
+        """每个**槽位**的「目录路径字典序名次」（路径列排序用，按需构建并缓存）。
+
+        先给目录 FRN 排名次（几万个目录，一次 O(d log d)），再把名次摊到槽位上
+        （定宽数组，排序时直接 ``__getitem__``）。同一目录下的条目名次相同，
+        稳定排序后它们自然保持名称序。
+        """
+        cached = self._perm.get(("pathrank", False))
+        if cached is not None:
+            return cached
+        paths = {frn: self._dir_path(frn).casefold() for frn in self._dirs}
+        ordered = sorted(paths.items(), key=lambda kv: kv[1])
+        rank_of = {frn: rank for rank, (frn, _path) in enumerate(ordered)}
+        ranks = array("I", bytes(4 * len(self._frn)))
+        parent = self._parent
+        get = rank_of.get
+        for slot in range(len(parent)):
+            ranks[slot] = get(parent[slot], 0)
+        self._perm[("pathrank", False)] = ranks
+        return ranks
+
+    def page(
+        self,
+        hits: array | None,
+        column: str,
+        desc: bool,
+        offset: int,
+        count: int,
+    ) -> dict[str, object]:
+        """取一页结果的槽位（不构造字符串，纯整数搬运）。
+
+        Args:
+            hits: 命中槽位集合；``None`` 表示全部。
+            column: 排序列。
+            desc: 是否降序。
+            offset: 起始下标。
+            count: 条数。
+
+        Returns:
+            ``{"slots": array, "total": int}``。
+        """
+        with self._lock:
+            if hits is None:
+                total = len(self._order)
+            else:
+                total = len(hits)
+            if total == 0 or offset >= total:
+                return {"slots": array("I"), "total": total}
+            need = offset + count
+            if column == "name" and not desc:
+                if hits is None:
+                    return {"slots": self._order[offset:need], "total": total}
+                return {"slots": hits[offset:need], "total": total}
+            if hits is None:
+                return {
+                    "slots": self.permutation(column, desc)[offset:need],
+                    "total": total,
+                }
+            return {"slots": self._ordered_hits(hits, column, desc)[offset:need],
+                    "total": total}
+
+    def _ordered_hits(self, hits: array, column: str, desc: bool) -> array:
+        """命中集按某列排好的**全序数组**（翻页复用，只算一次）。
+
+        两条路：命中数远小于全库 → 直接给命中集排序（几千条几十微秒）；命中很密 →
+        扫一遍全库序打表（O(n) 但只用整数比较）。选择结果连同命中集本身一起缓存，
+        于是「翻页 / 滚动加载」不再重复付这笔钱。
+        """
+        key = (id(hits), column, desc, self._version)
+        cached = self._page_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(hits) <= _SORT_HITS_LIMIT:
+            ordered = array("I", sorted(hits, key=self._column_key(column), reverse=desc))
+        else:
+            mask = bytearray(len(self._frn))
+            for slot in hits:
+                mask[slot] = 1
+            ordered = array(
+                "I",
+                (slot for slot in self.permutation(column, desc) if mask[slot]),
+            )
+        self._page_cache.clear()
+        self._page_cache[key] = ordered
+        return ordered
+
+    def rows(self, slots: array) -> list[VolumeRow]:
+        """把槽位翻译成结果字段（名字 + 目录路径 + 体积 + 时间）。
+
+        Args:
+            slots: 槽位序列（通常只有一页，200 个）。
+
+        Returns:
+            :class:`VolumeRow` 列表，顺序与入参一致。
+        """
+        out: list[VolumeRow] = []
+        with self._lock:
+            for slot in slots:
+                start = self._name_off[slot]
+                name = self._name[start : start + self._name_len[slot]].decode(
+                    "utf-8", "replace"
+                )
+                out.append(
+                    VolumeRow(
+                        name=name,
+                        dir=self._dir_path(self._parent[slot]),
+                        size=self._size_of(slot),
+                        mtime_code=self._mtime[slot],
+                        is_dir=bool(self._flags[slot] & FLAG_DIR),
+                        ext=_ext_of(name),
+                    )
+                )
+        return out
+
+    def sort_key(self, column: str, slot: int):
+        """某一列在跨卷合并时的排序键（同列类型必须一致，否则无法比较）。
+
+        Args:
+            column: ``name`` / ``size`` / ``mtime`` / ``path``。
+            slot: 槽位号。
+
+        Returns:
+            名字列 → 折叠后的字节串；体积/时间列 → 整数；路径列 → ``(目录, 名字)``。
+        """
+        with self._lock:
+            if column == "size":
+                return self._size_of(slot)
+            if column == "mtime":
+                return self._mtime[slot]
+            if column == "path":
+                return (self._dir_path(self._parent[slot]).casefold(), self._name_slice(slot))
+            return self._name_slice(slot)
+
+    def dir_path(self, frn: int) -> str:
+        """目录 FRN → 路径字符串（对外入口，USN 增量里拼路径用）。"""
+        with self._lock:
+            return self._dir_path(frn)
+
+    def _dir_path(self, frn: int) -> str:
+        """由父 FRN 逐级上溯拼出目录路径（带记忆化）。
+
+        Args:
+            frn: 目录的 FRN；条目自己的父目录。
+
+        Returns:
+            形如 ``C:\\Windows\\System32`` 的路径；根目录返回 ``C:\\``。
+
+        Note:
+            找不到父链（例如父目录已被删除）时返回已经拼到的部分，不会死循环。
+        """
+        cached = self._paths.get(frn)
+        if cached is not None:
+            return cached
+        parts: list[str] = []
+        current = frn
+        guard = 0
+        while guard < 96:
+            entry = self._dirs.get(current)
+            if entry is None:
+                break
+            parent, label = entry
+            parts.append(label)
+            if parent == current:
+                break
+            current = parent
+            guard += 1
+        parts.reverse()
+        if parts:
+            path = self.root + "\\".join(parts)
+        else:
+            path = self.root
+        if len(self._paths) < 200_000:
+            self._paths[frn] = path
+        return path
+
+    # ================================================================== 增量
+    def add(
+        self,
+        frn: int,
+        parent: int,
+        name: str,
+        *,
+        is_dir: bool,
+        size: int,
+        mtime_code: int,
+    ) -> None:
+        """插入（或替换同名同父的）一条记录。
+
+        由 USN 增量线程调用：``FILE_CREATE`` / ``RENAME_NEW_NAME`` 都走这里。
+
+        Args:
+            frn: 记录号。
+            parent: 父目录记录号。
+            name: 文件名（原始大小写）。
+            is_dir: 是否目录。
+            size: 体积（字节）。
+            mtime_code: 27 位日期码。
+        """
+        with self._lock:
+            folded = fold_name(name.encode("utf-8", "replace"))
+            existing = self._find_slot(parent, folded)
+            if existing is not None:
+                self._drop_slot(existing)
+            flags = FLAG_DIR if is_dir else 0
+            slot = self._append_slot(
+                frn=frn,
+                parent=parent,
+                size=size,
+                mtime_code=mtime_code,
+                flags=flags,
+                name_bytes=name.encode("utf-8", "replace"),
+                fold_bytes=folded,
+            )
+            pos = bisect.bisect_left(
+                _Names(self._fold, self._fold_off, self._fold_len, self._order), folded
+            )
+            self._order.insert(pos, slot)
+            if is_dir:
+                self._dirs[frn] = (parent, name)
+                self._paths.clear()
+            self._perm.clear()
+            self._match_cache.clear()
+            self._version += 1
+
+    def remove(self, parent: int, name: str) -> bool:
+        """删除一条记录（``FILE_DELETE`` / ``RENAME_OLD_NAME``）。
+
+        Args:
+            parent: 父目录记录号。
+            name: 文件名（旧名）。
+
+        Returns:
+            True 表示确实删掉了一条；False 表示索引里本来就没有。
+        """
+        with self._lock:
+            folded = fold_name(name.encode("utf-8", "replace"))
+            slot = self._find_slot(parent, folded)
+            if slot is None:
+                return False
+            self._drop_slot(slot)
+            return True
+
+    def touch(self, parent: int, name: str, *, size: int, mtime_code: int) -> bool:
+        """就地刷新体积与修改时间（内容写盘触发，名字没变）。
+
+        Args:
+            parent: 父目录记录号。
+            name: 文件名。
+            size: 新的体积。
+            mtime_code: 新的日期码。
+
+        Returns:
+            True 表示找到并更新了。
+        """
+        with self._lock:
+            folded = fold_name(name.encode("utf-8", "replace"))
+            slot = self._find_slot(parent, folded)
+            if slot is None:
+                return False
+            if size >= binfmt.SIZE_MAX:
+                self._size[slot] = binfmt.SIZE_MAX
+                self._size_ext[slot] = size
+            else:
+                self._size[slot] = size
+                self._size_ext.pop(slot, None)
+            self._mtime[slot] = mtime_code & 0xFFFFFFFF
+            self._match_cache.clear()
+            self._version += 1
+            self._perm.pop(("pathrank", False), None)
+            self._perm.pop(("size", True), None)
+            self._perm.pop(("size", False), None)
+            self._perm.pop(("mtime", True), None)
+            self._perm.pop(("mtime", False), None)
+            return True
+
+    def _find_slot(self, parent: int, folded: bytes) -> int | None:
+        """按「父目录 + 折叠名字」定位槽位（名字二分 + 等值区线性扫）。"""
+        view = _Names(self._fold, self._fold_off, self._fold_len, self._order)
+        pos = bisect.bisect_left(view, folded)
+        n = len(self._order)
+        while pos < n:
+            slot = self._order[pos]
+            if self._name_slice(slot) != folded:
+                return None
+            if self._parent[slot] == parent:
+                return slot
+            pos += 1
+        return None
+
+    def _drop_slot(self, slot: int) -> None:
+        """逻辑删除一个槽位（从名称序摘掉 + 标死，不搬数据）。"""
+        folded = self._name_slice(slot)
+        pos = bisect.bisect_left(
+            _Names(self._fold, self._fold_off, self._fold_len, self._order), folded
+        )
+        n = len(self._order)
+        while pos < n:
+            if self._order[pos] == slot:
+                del self._order[pos]
+                break
+            pos += 1
+        self._dead[slot] = 1
+        self._dead_count += 1
+        self._version += 1
+        self._match_cache.clear()
+        frn = self._frn[slot]
+        if self._flags[slot] & FLAG_DIR and frn in self._dirs:
+            del self._dirs[frn]
+            self._paths.clear()
+        self._perm.clear()
+
+
+# --------------------------------------------------------------------- 过滤条件
+#: 正则前导字面量允许出现的字符（出现其他字符立刻停止取字面量）
+_LITERAL_SAFE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+)
+
+
+def _leading_literal(pattern: str) -> str:
+    """从正则表达式里提取安全的前导字面量（用于先做前缀裁剪）。
+
+    Args:
+        pattern: 用户输入的正则。
+
+    Returns:
+        前导字面量；不足 2 个字符（收益太小 / 可能是纯元字符）时返回空串。
+    """
+    body = pattern.removeprefix("^")
+    out: list[str] = []
+    for ch in body:
+        if ch in _LITERAL_SAFE:
+            out.append(ch)
+        else:
+            break
+    return "".join(out) if len(out) >= 2 else ""
+
+
+def _time_threshold(time_range: str, now_seconds: float) -> float:
+    """「今天 / 本周 / 本月 / 本年」的起点时间戳（本地时区）。
+
+    Args:
+        time_range: ``today`` / ``week`` / ``month`` / ``year``。
+        now_seconds: 当前时间戳。
+
+    Returns:
+        起点时间戳（Unix 秒）；未知取值返回 0（不过滤）。
+    """
+    now = dt.datetime.fromtimestamp(now_seconds)
+    midnight = dt.datetime.combine(now.date(), dt.time.min)
+    match time_range:
+        case "today":
+            return midnight.timestamp()
+        case "week":
+            return (midnight - dt.timedelta(days=now.weekday())).timestamp()
+        case "month":
+            return midnight.replace(day=1).timestamp()
+        case "year":
+            return midnight.replace(month=1, day=1).timestamp()
+        case _:
+            return 0.0
+
+
+def _parse_custom_size(text: str) -> tuple[int, int | None]:
+    """解析 ``custom:<最小>,<最大>``（单位字节，空表示不限制）。"""
+    body = text.split(":", 1)[1] if ":" in text else ""
+    lo_text, _, hi_text = body.partition(",")
+
+    def to_int(value: str) -> int | None:
+        value = value.strip()
+        if not value:
+            return None
+        try:
+            return max(0, int(float(value)))
+        except ValueError:
+            return None
+
+    lo = to_int(lo_text)
+    hi = to_int(hi_text)
+    return (lo or 0, hi)
+
+
+def _filter_bounds(
+    spec: QuerySpec, now_seconds: float
+) -> tuple[int, int, int, int | None]:
+    """把结构化条件翻译成可直接比较的阈值。
+
+    Args:
+        spec: 查询条件。
+        now_seconds: 当前时间戳。
+
+    Returns:
+        ``(分类位图, 时间下界日期码, 体积下界, 体积上界)``；上界 ``None`` 表示不限。
+    """
+    cat_mask = CAT_ALL
+    if spec.category == "folder":
+        cat_mask = CAT_FOLDER
+    elif spec.category in CATEGORY_BITS:
+        cat_mask = CATEGORY_BITS[spec.category]
+
+    lo_code = 0
+    if spec.time_range != "any":
+        # 阈值换算成 27 位日期码（按天）：过滤循环里就只剩一次整数比较
+        lo_code = (int(_time_threshold(spec.time_range, now_seconds)) // 86_400) << MINUTE_BITS
+
+    if spec.size_range.startswith("custom:"):
+        lo_size, hi_size = _parse_custom_size(spec.size_range)
+    else:
+        lo_size, hi_size = _SIZE_RANGES.get(spec.size_range, (0, None))
+    return cat_mask, lo_code, lo_size, hi_size

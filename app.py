@@ -394,7 +394,7 @@ class LandingSite:
             (
                 "BOLT",
                 "极速查询",
-                "pnqi 的 MFT 索引 + FTS5 trigram 检索库，首屏 200 条 1~3ms，数十万结果毫秒返回。",
+                "直接读 $MFT 建 FRN 树 + 纯二进制索引，前缀/精确 <1ms，子串 20~60ms（213 万条目）。",
             ),
             (
                 "VIEW_IN_AR",
@@ -474,8 +474,8 @@ class LandingSite:
     def _architecture(self) -> ui.Control:
         steps = [
             (
-                "索引内核 ntfs_engine.py",
-                "pnqi 建 MFT/USN 源索引，FTS5 派生检索库（名称序 rank），查询只读、毫秒级。",
+                "索引内核 mftidx/",
+                "读 $MFT 建 FRN 树（只存 FRN/父FRN/名字/属性），USN 增量，纯二进制落盘。",
             ),
             (
                 "模型与基础设施",

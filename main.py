@@ -1,4 +1,4 @@
-"""CSearch 桌面应用入口（Everything 1.5 极速文件搜索）。
+"""CSearch 桌面应用入口（自研 MFT 索引的极速文件搜索）。
 
 运行：python main.py
 """
