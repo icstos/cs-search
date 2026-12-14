@@ -15,7 +15,7 @@
 关键结论：**模块导入全部发生在桌面客户端进程启动之前**。因此本模块顶层只做两件事：
 
 1. 导入期立刻用守护线程开始预热重依赖（``preload.start()``），让
-   「导入 sqlmodel / everytools / pystray…」与「拉起并初始化客户端」并行；
+   「导入 sqlmodel / pnqi / pystray…」与「拉起并初始化客户端」并行；
 2. ``boot`` 里只做页面配置与最小接线，先渲染一个轻量占位帧，等预热结束后再挂载
    真正的根组件 ``csearch.view.app.App``。
 
@@ -51,8 +51,8 @@ def _build_services(page: ui.Page) -> Any:
     from csearch.infra import (
         AsyncioEventBus,
         DefaultBackgroundFactory,
-        EverythingEngine,
         JsonBookmarkStore,
+        NtfsIndexEngine,
         JsonConfigStore,
         SqliteRunHistory,
         SystemFileOps,
@@ -74,7 +74,7 @@ def _build_services(page: ui.Page) -> Any:
     # 1) 基础设施（技术实现）
     screen = Win32Screen()
     bus = AsyncioEventBus()
-    engine = EverythingEngine()
+    engine = NtfsIndexEngine()
     config_store = JsonConfigStore()
     bookmark_store = JsonBookmarkStore()
     run_history = SqliteRunHistory()

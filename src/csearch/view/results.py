@@ -3,7 +3,7 @@
 本层零业务逻辑：行组件由 ``ctx.state`` 派生，交互转发给 ViewModel。
 
 视觉基线（cs-ui / M3）：列表是一块平整的内容面 —— 没有斑马纹，靠「选中态」
-承担位置反馈（与资源管理器、Everything 的桌面直觉一致）；表头用一层稍高的
+承担位置反馈（与资源管理器的桌面直觉一致）；表头用一层稍高的
 容器色与列表区分，列宽分隔条只在悬停/拖拽时浮现。
 
 性能设计（这是本文件最需要维护的部分，改前务必先读）：
@@ -307,11 +307,7 @@ def _table_header(ctx: AppContext) -> ui.Control:
 
 # --------------------------------------------------------------------- 空态
 def _engine_down_card(ctx: AppContext) -> ui.Control:
-    """引擎故障页：图标 + 说明 + 一键启动，整块居中。
-
-    这一块没有走 ``empty_block``：它需要一个**主操作按钮**，而且图标要带危险色
-    （故障不是"这里暂时空着"，是"坏了一件事"）。其余留白与空态保持同一套间距。
-    """
+    """引擎故障页：图标 + 说明 + 重试，整块居中。"""
     return ui.Container(
         expand=True,
         bgcolor=SURFACE,
@@ -327,22 +323,75 @@ def _engine_down_card(ctx: AppContext) -> ui.Control:
                     color=danger(),
                 ),
                 ui.Text(
-                    "Everything 服务未运行",
+                    "索引服务不可用",
                     size=FS["title"],
                     weight=FW["semibold"],
                     color=TEXT,
                 ),
                 ui.Text(
-                    ctx.state.engine_msg or "启动 Everything 后即可开始搜索",
+                    ctx.state.engine_msg or "请重试初始化索引",
                     size=FS["body"],
                     color=TEXT_SUB,
                 ),
                 ui.FilledButton(
-                    "一键启动 Everything",
-                    icon=ui.Icons.PLAY_ARROW,
-                    on_click=lambda e: ctx.actions.launch_everything(),
+                    "重试",
+                    icon=ui.Icons.REFRESH,
+                    on_click=lambda e: ctx.actions.retry_index(),
                 ),
             ],
+        ),
+    )
+
+
+def _indexing_card(ctx: AppContext) -> ui.Control:
+    """索引未就绪：构建进度 / 提权引导 / 失败重试。"""
+    state = ctx.state
+    need_admin = state.engine_action == "elevate"
+    failed = state.engine_action == "retry"
+    progress = state.engine_progress
+    if failed:
+        title, icon, tone = "索引暂不可用", ui.Icons.ERROR_OUTLINE, danger()
+        hint = state.engine_msg or "请检查源索引是否可读，然后重试"
+    elif need_admin:
+        title, icon, tone = "需要管理员权限", ui.Icons.ADMIN_PANEL_SETTINGS_OUTLINED, danger()
+        hint = state.engine_msg or "MFT 枚举与 USN 增量需要访问卷句柄"
+    else:
+        title, icon, tone = "正在建立 NTFS 索引", ui.Icons.HOURGLASS_TOP, ACCENT
+        hint = state.engine_msg or "首次建库需要一点时间"
+    controls: list[ui.Control] = [
+        ui.Icon(icon, size=ICON["3xl"], color=tone),
+        ui.Text(title, size=FS["title"], weight=FW["semibold"], color=TEXT),
+        ui.Text(hint, size=FS["body"], color=TEXT_SUB),
+    ]
+    if not (need_admin or failed) and 0.0 <= progress <= 1.0:
+        controls.append(
+            ui.Container(
+                width=280,
+                content=ui.ProgressBar(
+                    value=progress, height=4, bar_height=4, color=ACCENT
+                ),
+            )
+        )
+    if failed:
+        label, button_icon, handler = "重试", ui.Icons.REFRESH, ctx.actions.retry_index
+    elif need_admin:
+        label, button_icon, handler = (
+            "以管理员身份重启",
+            ui.Icons.SHIELD_OUTLINED,
+            ctx.actions.relaunch_elevated,
+        )
+    else:
+        label, button_icon, handler = "重新初始化", ui.Icons.REFRESH, ctx.actions.retry_index
+    controls.append(ui.FilledButton(label, icon=button_icon, on_click=lambda e: handler()))
+    return ui.Container(
+        expand=True,
+        bgcolor=SURFACE,
+        alignment=ui.Alignment(0, 0),
+        content=ui.Column(
+            alignment=ui.MainAxisAlignment.CENTER,
+            horizontal_alignment=ui.CrossAxisAlignment.CENTER,
+            spacing=SP["3"],
+            controls=controls,
         ),
     )
 
@@ -394,6 +443,9 @@ def Results(ctx: AppContext):
         if not state.engine_ok:
             _clear_row_cache()
             return _engine_down_card(ctx)
+        if not state.engine_ready:
+            _clear_row_cache()
+            return _indexing_card(ctx)
 
         # 搜索框为空：展示书签面板（行 memo 已在上方无条件求值，订阅不丢）
         if empty_query:
@@ -454,7 +506,10 @@ def Results(ctx: AppContext):
             rows,
             empty_query,
             state.engine_ok,
+            state.engine_ready,
             state.engine_msg,
+            state.engine_progress,
+            state.engine_action,
             state.searching,
             state.col_widths,
             state.drag_col,

@@ -96,7 +96,7 @@ class LandingSite:
         return _PALETTE[self.theme]
 
     def setup(self) -> None:
-        self.page.title = "CSearch - Everything 极速文件搜索"
+        self.page.title = "CSearch - 极速文件搜索"
         self.page.padding = 0
         self.page.spacing = 0
         self.page.scroll = ui.ScrollMode.AUTO
@@ -278,7 +278,7 @@ class LandingSite:
     # ------------------------------------------------------------------ 首屏
     def _hero(self) -> ui.Control:
         self._hero_title = ui.Text(
-            "Everything 内核 · 毫秒级文件搜索",
+            "NTFS 索引内核 · 毫秒级文件搜索",
             size=40,
             weight=ui.FontWeight.W_800,
             color=self.p["text"],
@@ -287,7 +287,7 @@ class LandingSite:
             animate_opacity=ui.Animation(700, ui.AnimationCurve.EASE_OUT),
         )
         self._hero_sub = ui.Text(
-            "基于 Everything 1.5 SDK 与 cs-ui 构建的桌面文件搜索工具：\n"
+            "基于 py-ntfs-quick-index（MFT + USN）与 cs-ui 构建的桌面文件搜索工具：\n"
             "原生 IPC 直查、分页流式渲染、全局热键、系统托盘、运行历史与书签，开箱即用。",
             size=15,
             color=self.p["sub"],
@@ -394,7 +394,7 @@ class LandingSite:
             (
                 "BOLT",
                 "极速查询",
-                "Everything IPC 直查 MFT 索引，分页限制传输量，数十万结果毫秒返回。",
+                "pnqi 的 MFT 索引 + FTS5 trigram 检索库，首屏 200 条 1~3ms，数十万结果毫秒返回。",
             ),
             (
                 "VIEW_IN_AR",
@@ -409,7 +409,7 @@ class LandingSite:
             (
                 "BOOKMARK",
                 "书签过滤",
-                "分类/时间/大小组合条件可存为书签，一键应用；支持 Everything 原生语法与正则。",
+                "分类/时间/大小组合条件可存为书签，一键应用；支持关键词与正则。",
             ),
             (
                 "HISTORY",
@@ -474,8 +474,8 @@ class LandingSite:
     def _architecture(self) -> ui.Control:
         steps = [
             (
-                "搜索内核 everything_engine.py",
-                "ctypes 直调 Everything 1.5 SDK DLL，分页查询 + 串行锁 + 内容搜索看门狗。",
+                "索引内核 ntfs_engine.py",
+                "pnqi 建 MFT/USN 源索引，FTS5 派生检索库（名称序 rank），查询只读、毫秒级。",
             ),
             (
                 "模型与基础设施",
@@ -573,13 +573,13 @@ class LandingSite:
                 1,
                 "安装依赖",
                 "pip install -e .",
-                "需要 Python 3.12+，并安装/运行 Everything 1.5（x64）。",
+                "需要 Python 3.12+ 与 py-ntfs-quick-index；首次建索引需要管理员权限。",
             ),
             (
                 2,
                 "启动应用",
                 "python main.py",
-                "桌面窗口启动；首次会自动检测 Everything 服务与索引状态。",
+                "桌面窗口启动；首次自动建索引并显示进度，就绪后即可搜索。",
             ),
             (
                 3,
@@ -635,7 +635,7 @@ class LandingSite:
                         ],
                     ),
                     ui.Text(
-                        "Everything 1.5 + cs-ui · 桌面极速文件搜索",
+                        "py-ntfs-quick-index + cs-ui · 桌面极速文件搜索",
                         size=12,
                         color=self.p["hint"],
                     ),

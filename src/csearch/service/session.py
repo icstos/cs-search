@@ -105,6 +105,7 @@ class SessionService:
         索引变更同步由 viewmodel 层的 ``sync_loop`` 承担，随组件卸载被取消，
         本层无需收尾。
         """
+        self._search.stop()
         if self.wheel is not None:
             self.wheel.stop()
             self.wheel = None

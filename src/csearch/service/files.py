@@ -9,7 +9,7 @@ from csearch.models.ports import FileOps
 
 
 class FileService:
-    """打开 / 定位 / 复制 / 删除 / 启动 Everything。"""
+    """打开 / 定位 / 复制 / 删除 / 管理员重启。"""
 
     def __init__(self, ops: FileOps) -> None:
         self._ops = ops
@@ -37,6 +37,6 @@ class FileService:
     def open_url(self, url: str) -> None:
         self._ops.open_url(url)
 
-    def launch_everything(self) -> bool:
-        """尝试启动 Everything（本地文件探测 + ShellExecute，毫秒级，同步即可）。"""
-        return self._ops.launch_everything()
+    def relaunch_elevated(self) -> bool:
+        """以管理员身份重启（ShellExecute runas，毫秒级，同步即可）。"""
+        return self._ops.relaunch_elevated()

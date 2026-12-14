@@ -18,6 +18,7 @@ from csearch.models.entities import (
     Bookmark,
     BridgeEvent,
     EngineStatus,
+    QuerySpec,
     ResultItem,
     SearchOutcome,
     WindowGeometry,
@@ -36,10 +37,10 @@ class EventBus(Protocol):
 
 @runtime_checkable
 class SearchEngine(Protocol):
-    """Everything 查询内核（分页查询 / 排序）。
+    """本地 NTFS 索引内核（分页查询 / 排序 / 变更代次）。
 
-    不含「索引变更监听」：当前 SDK DLL 没有任何变更通知 API，同步改由
-    viewmodel 层轮询实现（见 src/csearch/viewmodel/search.py::sync_loop）。
+    ``generation`` 是索引内容的单调版本号：内核每真正应用一批文件变更就 +1。
+    viewmodel 只在它变化时重查一页（见 search.py::sync_loop），空闲时零查询开销。
     """
 
     version: str
@@ -50,7 +51,18 @@ class SearchEngine(Protocol):
     @property
     def error_message(self) -> str: ...
 
+    @property
+    def generation(self) -> int: ...
+
     def check_status(self) -> EngineStatus: ...
+
+    def retry(self) -> None:
+        """重新初始化索引（构建失败 / 权限变化后的手动补救）。"""
+        ...
+
+    def stop(self) -> None:
+        """停止增量线程（退出应用时调用，释放源索引锁）。"""
+        ...
 
     def build_query(
         self,
@@ -59,18 +71,21 @@ class SearchEngine(Protocol):
         time_range: str,
         size_range: str,
         regex: bool = False,
-    ) -> str: ...
-
-    def sort_value(self, column: str, desc: bool) -> int: ...
+    ) -> QuerySpec: ...
 
     def search(
-        self, query: str, sort_val: int, offset: int = 0, count: int = 200
+        self,
+        spec: QuerySpec,
+        sort_col: str,
+        desc: bool,
+        offset: int = 0,
+        count: int = 200,
     ) -> SearchOutcome: ...
 
 
 @runtime_checkable
 class FileOps(Protocol):
-    """文件系统操作（打开 / 定位 / 复制 / 回收站删除 / 启动 Everything）。"""
+    """文件系统操作（打开 / 定位 / 复制 / 回收站删除 / 管理员重启）。"""
 
     def open_items(self, items: list[ResultItem]) -> list[str]: ...
 
@@ -86,7 +101,7 @@ class FileOps(Protocol):
 
     def open_url(self, url: str) -> None: ...
 
-    def launch_everything(self) -> bool: ...
+    def relaunch_elevated(self) -> bool: ...
 
 
 @runtime_checkable

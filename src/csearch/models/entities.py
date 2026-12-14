@@ -29,6 +29,22 @@ class ResultItem:
 
 
 @dataclass(frozen=True)
+class QuerySpec:
+    """一次搜索的完整条件（引擎无关的结构化描述）。
+
+    为什么不沿用上一版的扁平查询串：新内核按自己的 SQL 检索，查询串需要
+    再解析一遍既多一层转义、也无法表达「分类/时间/大小」这些结构化条件。
+    不可变 dataclass 还能直接参与 ``==`` 比较（``last_query`` 判别用）。
+    """
+
+    keyword: str = ""
+    category: str = "all"
+    time_range: str = "any"
+    size_range: str = "any"
+    regex: bool = False
+
+
+@dataclass(frozen=True)
 class SearchOutcome:
     """一次分页查询的结果（rows 为本次请求区间内的条目，total 为全量匹配数）。"""
 
@@ -38,10 +54,17 @@ class SearchOutcome:
 
 @dataclass(frozen=True)
 class EngineStatus:
-    """Everything 服务探测结果。"""
+    """索引引擎状态快照（available=引擎存在；ready=索引可查询）。"""
 
     available: bool
     message: str = ""
+    ready: bool = True
+    #: 0~1 的构建进度；-1 表示进度未知（不画进度条）
+    progress: float = -1.0
+    #: 可执行的补救动作："elevate"（需管理员重启）/ "retry" / ""
+    action: str = ""
+    #: 索引条目数（就绪后展示，未就绪为 0）
+    count: int = 0
 
 
 @dataclass

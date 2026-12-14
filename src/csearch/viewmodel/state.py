@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import ui
 
 from csearch.models.constants import DEFAULT_COL_WIDTHS
-from csearch.models.entities import Bookmark, ResultItem
+from csearch.models.entities import Bookmark, QuerySpec, ResultItem
 from csearch.models.enums import DialogKind, Focus, MenuKind
 
 
@@ -30,7 +30,7 @@ class AppState:
     category: str = "all"
     time_range: str = "any"
     size_range: str = "any"
-    use_regex: bool = False  # 正则开关（内联 regex: 函数，参考 Everything）
+    use_regex: bool = False  # 正则开关（正则在检索库里用 Python 正则过滤）
     sort_col: str = "name"
     sort_desc: bool = False
 
@@ -46,10 +46,14 @@ class AppState:
     elapsed_ms: float = 0.0
     max_ext: float = 0.0  # 列表当前最大滚动范围（on_scroll 同步，滚轮夹紧用）
 
-    # ---- 引擎状态 ----
-    engine_ok: bool = True
+    # ---- 索引引擎状态 ----
+    engine_ok: bool = True          # 引擎存在（可用）
+    engine_ready: bool = False      # 索引可查询
     engine_msg: str = ""
     engine_version: str = ""
+    engine_progress: float = -1.0   # 0~1；-1 = 未知（不画进度条）
+    engine_action: str = ""         # "" / "elevate" / "retry"
+    engine_count: int = 0           # 索引条目数
 
     # ---- 选中（集合变更时整体替换以触发重绘） ----
     selected: set[int] = field(default_factory=set)
@@ -87,8 +91,10 @@ class AppState:
 
     # ---- 搜索编排内部 ----
     seq: int = 0              # 竞态防护：最新查询序号
-    last_query: str = ""      # 最近执行的查询串（增量加载复用）
-    last_sort: int = 0
+    last_query: QuerySpec | None = None  # 最近执行的条件（增量加载复用）
+    last_sort_col: str = "name"
+    last_sort_desc: bool = False
+    applied_gen: int = 0      # 已落地的索引代次（sync_loop 据此判断是否要重查）
     loading_more: bool = False
     balloon_shown: bool = False
     quitting: bool = False

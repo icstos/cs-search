@@ -37,13 +37,21 @@ def _left_text(state: AppState) -> str:
 def _right_text(state: AppState) -> str:
     """右侧状态文案。"""
     if not state.engine_ok:
-        return "Everything 未运行"
+        return "索引服务不可用"
+    if not state.engine_ready:
+        if state.engine_action == "elevate":
+            return "需要管理员权限"
+        if state.engine_action == "retry":
+            return "索引不可用"
+        if 0.0 <= state.engine_progress <= 1.0:
+            return f"索引构建中 {state.engine_progress * 100:.0f}%"
+        return "索引构建中…"
     if state.searching:
         return "搜索中…"
     if state.query.strip():
         return f"耗时 {state.elapsed_ms:.0f} ms"
-    if state.engine_version:
-        return f"Everything {state.engine_version} 就绪"
+    if state.engine_count:
+        return f"NTFS 索引 · {state.engine_count:,} 项"
     return "就绪"
 
 
@@ -51,9 +59,9 @@ def _tone(state: AppState) -> str:
     """状态点的语气：故障 / 进行中 / 正常 / 空闲。"""
     if not state.engine_ok:
         return "danger"
-    if state.searching:
+    if not state.engine_ready or state.searching:
         return "warning"
-    if state.query.strip() or state.engine_version:
+    if state.query.strip() or state.engine_count:
         return "success"
     return "neutral"
 

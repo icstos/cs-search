@@ -1,13 +1,12 @@
 [project]
 name = "cs-search"
-version = "2.0.0"
-description = "CSearch - Everything 1.5 极速文件搜索（ui 声明式，Windows）"
+version = "3.0.0"
+description = "CSearch - 基于 NTFS 索引的极速文件搜索（ui 声明式，Windows）"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "cs-ui>=0.2.0",
-    "everytools>=0.2.2",
-    "requests>=2.31",
+    "py-ntfs-quick-index>=0.1.13",
     "pynput>=1.7",
     "pystray>=0.19.5",
     "pillow>=10.0",

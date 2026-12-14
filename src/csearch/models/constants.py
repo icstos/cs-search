@@ -37,18 +37,37 @@ def is_valid_hotkey(combo: str) -> bool:
     return any(p not in HOTKEY_MODIFIERS for p in parts)
 
 
-# --------------------------------------------------------------------- Everything 排序码
-# Everything 1.5 服务器实测顺序式（升序 n / 降序 n+1）
-SORT_NAME_ASC, SORT_NAME_DESC = 1, 2
-SORT_PATH_ASC, SORT_PATH_DESC = 3, 4
-SORT_SIZE_ASC, SORT_SIZE_DESC = 5, 6
-SORT_DATE_MODIFIED_ASC, SORT_DATE_MODIFIED_DESC = 13, 14
-
 # --------------------------------------------------------------------- 搜索调参
 PAGE_SIZE = 200  # 每页加载条数
 MAX_LOADED = 5000  # 单会话最大加载量
-DEBOUNCE_MS = 150  # 输入防抖毫秒数
-QUERY_TIMEOUT = 5.0  # content: 实时扫描看门狗（秒）
+DEBOUNCE_MS = 120  # 输入防抖毫秒数（索引端首屏 <5ms，防抖是主要感知延迟）
+# FTS5 trigram 至少需要 3 个字符才有索引项；更短的关键词走名称序扫描兜底。
+FTS_MIN_TOKEN = 3
+# 排序查询的路径选择：命中稠密时「按排序索引顺序扫、命中即停」比「物化全部命中
+# 再排序」快两个数量级；命中稀疏时顺序扫要走过大量不匹配的行，排序命中集更便宜。
+# 判据是「预计要扫过的索引行数」与「命中数」的比值 —— 按索引扫一行和排序一行的
+# 单价接近，所以扫描量超过命中数的这个倍数就退回排序。见 search_store._sorted_page。
+ORDERED_SCAN_SLACK = 2.0
+
+# --------------------------------------------------------------------- NTFS 索引
+# 索引分两层（改前先读 src/csearch/infra/search_store.py 顶部说明）：
+#   1) 源索引：py-ntfs-quick-index 在卷根 `<盘>:\pnqi.index.sqlite` 用 MFT 建、USN 增量；
+#   2) 检索库：本应用在 %LOCALAPPDATA%/CSearch/index 下维护的 FTS5 派生库。
+# 检索库可脱离源索引独立读取（无需管理员），因此只读模式也能极速搜索。
+PNQI_INDEX_NAME = "pnqi.index.sqlite"
+SEARCH_INDEX_NAME = "search_index.sqlite"
+SEARCH_INDEX_SCHEMA = 2
+# 名称序 rank 的间隙：新文件插入时取前后中点，65536 个间隙足够日常使用；
+# 用尽时只在本地区间内重排（见 search_store._rebalance）。
+RANK_GAP = 65536
+
+
+def default_search_index_dir() -> str:
+    """检索库目录（不依赖 UI / 平台模块，便于测试覆盖）。"""
+    import os
+
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "CSearch", "index")
 # 结果落地分片大小 / 批间让出秒数。
 # 每新增一行控件，flet 都要为它及其子树做一次注册（_configure_dataclass），实测约
 # 0.9ms/行；片数越多，「整体重走一遍列表」的次数就越多，总开销随之上升。实测 200 条
@@ -58,25 +77,46 @@ RESULT_CHUNK = 100  # 结果落地分片大小：批间让出事件循环，输�
 CHUNK_RENDER_GAP = 0.01  # 分片之间让出的秒数
 
 # --------------------------------------------------------------------- 外部变更同步
-# 外部程序（资源管理器等）增删改文件后，索引会跟着变，但界面上的结果列表不会自己刷新。
-# everytools 附带的 Everything64.dll 是 1.4 SDK（实测导出表无 Everything_SetNotifyWindow，
-# 也没有任何索引变更通知 API），因此只能轮询；为了「实时」又不烧 CPU，分两级探针：
-#
-#   浅探（每拍，2 × max=1）：对比 total + 首行 + 已加载区间末行
-#       → 覆盖新建 / 删除 / 移入移出，以及「总数与首行都不变」的改名位移
-#         （只比首行时，bbb→zzz 这类改名只能等全探兜底，真机实测延迟 1.95s；
-#          补上末行采样后降到 1.06s，与新建/删除同级）
-#   全探（每 N 拍一次，max=已加载行数）：对比全部已加载行
-#       → 兜底覆盖区间内任意细微变化（改大小 / 改时间 / 中段改名）
-#
-# 进程内实测单次查询耗时（本机 278 万条目索引）：
-#   max=1 → 2.9 / 3.9 / 4.6ms（min/中位/max）；max=200 → 10.1 / 11.6 / 35.8ms
-# 开销几乎全在 Everything 侧的搜索+排序，与 max 只是弱相关。按 TICK=700ms、N=3 计：
-# 浅探 2×3.9 = 7.8ms/0.7s ≈ 11ms/s、全探 11.6ms/2.1s ≈ 5.5ms/s，
-# 合计约 1.7% 单核 —— 且窗口隐藏到托盘时完全不探。
-SYNC_TICK_MS = 700  # 同步节拍（一拍 = 一次浅探）
-SYNC_DEEP_EVERY = 3  # 每 N 拍做一次全量探（覆盖「total 不变」的改名类变更）
-SYNC_QUIET_MS = 500  # 距最近一次输入不足该值时不探，避免与打字节奏抢查询锁
+# 索引内核是我们自己的一条流水线（pnqi 的 USN 增量 → 检索库同步），因此不再需要
+# 上一版「两级查询探针」：内核每次真正应用了变更就把 generation +1，viewmodel 只在
+# generation 变化时重查一页并原地补丁，空闲时零查询开销。
+INDEX_REFRESH_TICK_MS = 800  # 源索引 USN 增量节拍
+INDEX_STATUS_TICK_MS = 600  # 索引构建进度的轮询节拍（UI 侧）
+SYNC_TICK_MS = 500  # viewmodel 检查 generation 的节拍
+
+# --------------------------------------------------------------------- 文件分类
+# 分类 → 扩展名集合（含点，小写）。folder 走 is_dir，不在此表。
+CATEGORY_EXTS: dict[str, frozenset[str]] = {
+    "doc": frozenset({
+        ".txt", ".md", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt",
+        ".pptx", ".csv", ".rtf", ".odt", ".ods", ".odp", ".epub", ".mobi",
+        ".wps", ".et", ".dps", ".tex", ".log",
+    }),
+    "pic": frozenset({
+        ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".ico",
+        ".tif", ".tiff", ".heic", ".heif", ".raw", ".psd", ".ai",
+    }),
+    "video": frozenset({
+        ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v",
+        ".mpg", ".mpeg", ".ts", ".rmvb", ".3gp",
+    }),
+    "audio": frozenset({
+        ".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma", ".ape",
+        ".opus", ".aiff",
+    }),
+    "archive": frozenset({
+        ".zip", ".rar", ".7z", ".gz", ".bz2", ".xz", ".tar", ".iso",
+        ".cab", ".jar", ".war", ".zst",
+    }),
+    "exe": frozenset({
+        ".exe", ".msi", ".bat", ".cmd", ".com", ".ps1", ".vbs", ".scr",
+        ".appx", ".msix",
+    }),
+    "lnk": frozenset({".lnk", ".url"}),
+}
+
+# --------------------------------------------------------------------- 窗口
+MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT = 760, 480
 
 # --------------------------------------------------------------------- 结果列表
 ROW_HEIGHT = 30  # 固定行高（逻辑像素）：懒加载估算滚动范围 + 键盘跟随滚动
@@ -115,8 +155,7 @@ CATEGORIES: list[tuple[str, str]] = [
     ("audio", "音频"),
     ("archive", "压缩包"),
     ("exe", "可执行文件"),
-    # 快捷方式：.lnk（本地快捷方式）+ .url（网页快捷方式）。两者在索引里都是普通文件，
-    # 只能用 ext: 列表匹配 —— Everything 1.4 SDK 没有 lnk: 之类的原生筛选器。
+    # 快捷方式：.lnk（本地快捷方式）+ .url（网页快捷方式），按扩展名筛选。
     ("lnk", "快捷方式"),
 ]
 
@@ -160,8 +199,4 @@ def menu_height(item_count: int, separator_count: int = 0) -> float:
         + MENU_PANEL_PADDING * 2
     )
 
-# --------------------------------------------------------------------- 窗口
-MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT = 760, 480
 
-# --------------------------------------------------------------------- 外部链接
-EVERYTHING_DOWNLOAD_URL = "https://www.voidtools.com/zh-cn/downloads/"

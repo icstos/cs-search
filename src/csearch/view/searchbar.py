@@ -48,7 +48,7 @@ def _regex_toggle(ctx: AppContext) -> ui.Control:
         tooltip=(
             "正则搜索：已开启，点击关闭（按正则匹配文件名）"
             if on
-            else r"正则搜索：点击开启（参考 Everything，如 ^report.*\.xlsx$）"
+            else r"正则搜索：点击开启（如 ^report.*\.xlsx$）"
         ),
         style=ui.ButtonStyle(
             color=ACCENT if on else TEXT_SUB,
@@ -137,7 +137,7 @@ def _search_field(ctx: AppContext, text: str) -> ui.TextField:
         hint_text=(
             r"正则模式：输入正则表达式匹配文件名，如 ^report.*\.xlsx$"
             if state.use_regex
-            else "搜索文件名 · 支持 ext: / content: / 正则"
+            else "搜索文件名或路径 · 空格分隔多个关键词"
         ),
         expand=True,
         dense=True,

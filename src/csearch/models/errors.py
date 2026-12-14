@@ -8,7 +8,7 @@ from __future__ import annotations
 
 
 class EngineUnavailableError(RuntimeError):
-    """Everything 服务不可用（未运行 / SDK 加载失败 / 连接断开）。"""
+    """索引引擎不可用（源索引缺失 / 检索库未就绪 / 查询失败）。"""
 
 
 class SearchTimeoutError(RuntimeError):

@@ -1,7 +1,7 @@
-"""搜索服务：编排「查询构建 → 分页检索 → 运行次数回填」的完整流程。
+"""搜索服务：编排「条件构建 → 分页检索 → 运行次数回填」的完整流程。
 
-只依赖 ``SearchEngine`` / ``RunHistory`` 两个抽象端口，不感知 Everything SDK、
-SQLite 或 everytools 的存在。
+只依赖 ``SearchEngine`` / ``RunHistory`` 两个抽象端口，不感知 pnqi / FTS5 / SQLite
+的存在。
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 
 from csearch.models.constants import PAGE_SIZE
-from csearch.models.entities import EngineStatus, SearchOutcome
+from csearch.models.entities import EngineStatus, QuerySpec, SearchOutcome
 from csearch.models.ports import RunHistory, SearchEngine
 
 
@@ -33,8 +33,19 @@ class SearchService:
     def error_message(self) -> str:
         return self._engine.error_message
 
+    @property
+    def generation(self) -> int:
+        """索引内容版本号：变化即意味着有外部文件变更已落库。"""
+        return self._engine.generation
+
     async def check_status(self) -> EngineStatus:
         return await asyncio.to_thread(self._engine.check_status)
+
+    def retry(self) -> None:
+        self._engine.retry()
+
+    def stop(self) -> None:
+        self._engine.stop()
 
     # ------------------------------------------------------------------ 查询构建
     def build_query(
@@ -44,23 +55,27 @@ class SearchService:
         time_range: str,
         size_range: str,
         regex: bool = False,
-    ) -> str:
+    ) -> QuerySpec:
         return self._engine.build_query(keyword, category, time_range, size_range, regex)
-
-    def sort_value(self, column: str, desc: bool) -> int:
-        return self._engine.sort_value(column, desc)
 
     # ------------------------------------------------------------------ 分页检索
     async def search_page(
-        self, query: str, sort_val: int, offset: int = 0, count: int = PAGE_SIZE
+        self,
+        spec: QuerySpec,
+        sort_col: str,
+        desc: bool,
+        offset: int = 0,
+        count: int = PAGE_SIZE,
     ) -> SearchOutcome:
         """一次线程池往返内完成「分页查询 + 运行次数回填」（含增量加载页）。"""
-        return await asyncio.to_thread(self._query_page, query, sort_val, offset, count)
+        return await asyncio.to_thread(
+            self._query_page, spec, sort_col, desc, offset, count
+        )
 
     def _query_page(
-        self, query: str, sort_val: int, offset: int, count: int
+        self, spec: QuerySpec, sort_col: str, desc: bool, offset: int, count: int
     ) -> SearchOutcome:
-        outcome = self._engine.search(query, sort_val, offset, count)
+        outcome = self._engine.search(spec, sort_col, desc, offset, count)
         counts = self._history.get_counts(r.full_path for r in outcome.rows)
         if counts:
             for row in outcome.rows:

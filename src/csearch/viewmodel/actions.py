@@ -1,4 +1,4 @@
-"""文件动作视图模型：打开 / 定位 / 复制 / 删除 / 打开文件夹 / 运行次数 / 启动引擎。
+"""文件动作视图模型：打开 / 定位 / 复制 / 删除 / 打开文件夹 / 运行次数 / 索引补救。
 
 全部系统调用交给 service 层入线程池；本层只负责「把结果翻译成状态与提示」，
 删除默认移入回收站、无需确认，删除后本地即时移除并选中下一项，再后台重查同步。
@@ -10,7 +10,6 @@ import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from csearch.models.constants import EVERYTHING_DOWNLOAD_URL
 from csearch.models.entities import ResultItem
 from csearch.models.enums import DialogKind
 
@@ -155,13 +154,19 @@ class ActionsViewModel:
             f"已移入回收站 {len(deleted_paths)} 项"
             + (f"，失败：{errors[0]}" if errors else "")
         )
-        if deleted_paths:
-            asyncio.create_task(self._ctx.search.sync_refresh())  # 原地重查，不跳回顶部
+        # 不在这里立即重查：索引跟随文件系统有约 1s 的 USN 延迟，立刻重查会把
+        # 刚删掉的行重新放回列表。generation 变化后的 sync_loop 会自然对齐。
 
-    # ------------------------------------------------------------------ 引擎引导
-    def launch_everything(self) -> None:
-        """一键启动 Everything；找不到程序则打开下载页。"""
-        if self._s.files.launch_everything():
-            self._s.toast("正在启动 Everything…")
+    # ------------------------------------------------------------------ 索引补救
+    def relaunch_elevated(self) -> None:
+        """以管理员身份重启（MFT/USN 读取需要卷句柄权限）。"""
+        if self._s.files.relaunch_elevated():
+            self._s.toast("正在以管理员身份重启 CSearch…")
+            asyncio.create_task(self._ctx.window.quit())
         else:
-            self._s.files.open_url(EVERYTHING_DOWNLOAD_URL)
+            self._s.toast("无法自动提权，请右键「以管理员身份运行」CSearch")
+
+    def retry_index(self) -> None:
+        """重新初始化索引（上次构建失败 / 权限刚变化）。"""
+        self._s.search.retry()
+        self._s.toast("正在重新初始化索引…")

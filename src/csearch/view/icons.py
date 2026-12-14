@@ -1,4 +1,4 @@
-"""文件类型 → 图标/颜色 映射（Everything 风格辨识度）。"""
+"""文件类型 → 图标/颜色 映射（桌面搜索工具的高辨识度配色）。"""
 
 from __future__ import annotations
 

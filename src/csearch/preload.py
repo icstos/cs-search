@@ -7,7 +7,7 @@
 → 客户端连上后才回调 ``boot``。也就是说，**模块导入全部发生在客户端进程启动之前**，
 两者是纯串行关系。而本项目的导入里，真正的大头都不在 flet 上：
 
-- ``everytools``（连带 ``requests``/``charset_normalizer``）        ~0.9s
+- ``pnqi``（索引内核，连带 ``tqdm`` / ``py-admin-launch``）        ~0.3s
 
 在导入期就把它们丢给守护线程去做，主线程立刻返回并进入 ``ui.run``，于是
 「拉起并初始化桌面客户端」这段时间被拿来做导入，二者并行。实测可省下约 0.6~0.9s
@@ -30,7 +30,7 @@ import threading
 
 # 需要预热的重模块：按「导入图顺序」排列，避免重复触发同一棵子树
 _MODULES: tuple[str, ...] = (
-    "everytools.core.dll_loader",  # Everything SDK 绑定（连带 requests 等）
+    "pnqi.indexer",                # NTFS 索引内核（MFT / USN / SQLite）
     "csearch.infra",               # 基础设施层门面（ctypes / JSON / SQLite 仓储）
     "csearch.service",             # 服务层门面
     "csearch.viewmodel",           # 视图模型层门面

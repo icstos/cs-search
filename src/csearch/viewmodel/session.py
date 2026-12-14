@@ -10,6 +10,8 @@ import asyncio
 import os
 from typing import TYPE_CHECKING
 
+from csearch.models.constants import INDEX_STATUS_TICK_MS
+from csearch.models.entities import EngineStatus
 from csearch.models.enums import BridgeEventType
 
 if TYPE_CHECKING:
@@ -34,20 +36,47 @@ class SessionViewModel:
         asyncio.create_task(self._ctx.window.ensure_on_screen_later())
 
         status = await self._s.session.start_background()
-        self.state.engine_ok = status.available
-        self.state.engine_msg = status.message
+        self.apply_engine_status(status)
         self.state.engine_version = self._s.search.version
         self.state.bookmarks = self._s.bookmarks.load()
         self.state.theme_mode = self._s.config.load().theme
 
-        # 说明：外部文件变更的实时同步由 ctx.search.sync_loop() 常驻承担
-        # （见 view/app.py 的任务装配），此处无需接线。
+        # 索引构建是后台线程：这里常驻轮询进度，直到就绪（就绪后降为低频刷新计数）。
+        asyncio.create_task(self.watch_index())
 
         # 启动即搜索（环境变量 CSEARCH_QUERY；默认空 = 展示书签面板）
         init_query = os.environ.get(INIT_QUERY_ENV, "").strip()
         if init_query:
             self._ctx.search.set_query(init_query, run=False)  # 程序化回填搜索框
-        await self._ctx.search.run_search()
+        if status.ready:
+            await self._ctx.search.run_search()
+
+    # ------------------------------------------------------------------ 索引状态
+    def apply_engine_status(self, status: EngineStatus) -> None:
+        """把引擎状态快照落到 UI 状态（字段整体替换触发状态栏/结果区重绘）。"""
+        self.state.engine_ok = status.available
+        self.state.engine_ready = status.ready
+        self.state.engine_msg = status.message
+        self.state.engine_progress = status.progress
+        self.state.engine_action = status.action
+        self.state.engine_count = status.count
+
+    async def watch_index(self) -> None:
+        """轮询索引构建进度；就绪的那一刻补一次搜索（用户可能已经输入了关键词）。"""
+        was_ready = self.state.engine_ready
+        searched = False
+        while not self.state.quitting:
+            await asyncio.sleep(INDEX_STATUS_TICK_MS / 1000)
+            status = await self._s.search.check_status()
+            self.apply_engine_status(status)
+            if status.ready and not was_ready:
+                self._s.toast("索引已就绪，开始搜索")
+            if status.ready and not searched and self.state.query.strip():
+                searched = True
+                asyncio.create_task(self._ctx.search.run_search())
+            if status.ready:
+                searched = True
+            was_ready = status.ready
 
     # ------------------------------------------------------------------ 事件桥
     async def bridge_loop(self) -> None:

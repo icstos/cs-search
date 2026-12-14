@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
-import shutil
 import subprocess
+import sys
 import webbrowser
+from pathlib import Path
 
 from csearch.models.entities import ResultItem
 from csearch.models.ports import Screen
@@ -94,25 +96,26 @@ class SystemFileOps:
         except Exception:  # noqa: BLE001
             pass
 
-    def launch_everything(self) -> bool:
-        """尝试启动 Everything；失败返回 False。"""
-        program_files = os.environ.get("ProgramFiles", "")
-        program_files_x86 = os.environ.get("ProgramFiles(x86)", "")
-        local_appdata = os.environ.get("LOCALAPPDATA", "")
-        candidates = [
-            os.path.join(program_files, "Everything", "Everything.exe"),
-            os.path.join(program_files_x86, "Everything", "Everything.exe"),
-            os.path.join(local_appdata, "Programs", "Everything", "Everything.exe"),
-            shutil.which("Everything"),
-        ]
-        for candidate in candidates:
-            if candidate and os.path.isfile(candidate):
-                try:
-                    os.startfile(candidate)  # type: ignore[attr-defined]
-                    return True
-                except Exception:  # noqa: BLE001
-                    return False
-        return False
+    def relaunch_elevated(self) -> bool:
+        """以管理员身份重新启动本程序（NTFS 索引构建/刷新需要卷句柄权限）。
+
+        用 ShellExecuteW 的 ``runas`` 触发 UAC；返回 False 表示未拉起（用户可能取消）。
+        打包态直接重启 exe，开发态重新执行 ``main.py``（项目根定位见 __file__ 层级）。
+        """
+        try:
+            if getattr(sys, "frozen", False):
+                exe, params = sys.executable, ""
+            else:
+                exe = sys.executable
+                root = Path(__file__).resolve().parents[3]
+                main = root / "main.py"
+                params = f'"{main}"' if main.exists() else "-m csearch"
+            result = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", exe, params, os.getcwd(), 1
+            )
+            return int(result) > 32
+        except Exception:  # noqa: BLE001
+            return False
 
     # ------------------------------------------------------------------ 内部
     @staticmethod
