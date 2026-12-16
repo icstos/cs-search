@@ -12,6 +12,7 @@ import sys
 import webbrowser
 from pathlib import Path
 
+from csearch.models.constants import ELEVATED_FLAG
 from csearch.models.entities import ResultItem
 from csearch.models.ports import Screen
 
@@ -104,12 +105,13 @@ class SystemFileOps:
         """
         try:
             if getattr(sys, "frozen", False):
-                exe, params = sys.executable, ""
+                exe, params = sys.executable, ELEVATED_FLAG
             else:
                 exe = sys.executable
                 root = Path(__file__).resolve().parents[3]
                 main = root / "main.py"
-                params = f'"{main}"' if main.exists() else "-m csearch"
+                target = f'"{main}"' if main.exists() else "-m csearch"
+                params = f"{target} {ELEVATED_FLAG}"
             result = ctypes.windll.shell32.ShellExecuteW(
                 None, "runas", exe, params, os.getcwd(), 1
             )

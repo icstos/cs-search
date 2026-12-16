@@ -98,6 +98,12 @@ class AppConfig:
     hotkey: str
     start_hidden: bool = False
     theme: str = "system"  # system / light / dark
+    #: 非管理员启动时是否自动以管理员身份重启。
+    #:
+    #: 为什么默认开（改前先读）：读取 ``$MFT`` / USN 日志需要卷句柄，非管理员拿不到，
+    #: 于是索引只能读不能更新 —— **新建的文件永远不会出现在结果里**。为这个体验
+    #: 付一次 UAC 是划算的；不想提权的用户可以在 config.json 里关掉。
+    elevate_on_start: bool = True
 
 
 @dataclass(frozen=True)

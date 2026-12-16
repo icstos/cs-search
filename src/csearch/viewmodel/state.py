@@ -54,6 +54,9 @@ class AppState:
     engine_progress: float = -1.0   # 0~1；-1 = 未知（不画进度条）
     engine_action: str = ""         # "" / "elevate" / "retry"
     engine_count: int = 0           # 索引条目数
+    #: 只读：索引能搜，但拿不到卷句柄 → 不会跟随文件系统变更（新建文件不出现）。
+    #: 界面必须把这件事说出来，否则用户会以为「搜索坏了」。
+    engine_readonly: bool = False
 
     # ---- 选中（集合变更时整体替换以触发重绘） ----
     selected: set[int] = field(default_factory=set)

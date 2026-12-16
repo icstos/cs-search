@@ -25,6 +25,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 from typing import Any
 
 import ui
@@ -33,6 +35,8 @@ from csearch import preload
 from csearch._paths import assets_dir
 from csearch.models.constants import (
     APP_TITLE,
+    ELEVATED_ENV,
+    ELEVATED_FLAG,
     ICON_ASSET,
     MIN_WINDOW_HEIGHT,
     MIN_WINDOW_WIDTH,
@@ -248,5 +252,9 @@ async def boot(page: ui.Page) -> None:
 
 
 def run() -> None:
+    # 提权子进程会带 ``--elevated``：记进环境变量，让 viewmodel 知道「已经试过提权」，
+    # 从而不会在用户拒绝 UAC 后无限重试（每次拒绝都会再弹一次 UAC 是不可接受的）。
+    if ELEVATED_FLAG in sys.argv:
+        os.environ[ELEVATED_ENV] = "1"
     # Flet 1.0 默认 AppView.FLET_APP 即桌面原生窗口
     ui.run(boot, assets_dir=_ASSETS_DIR)

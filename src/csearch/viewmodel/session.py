@@ -10,7 +10,7 @@ import asyncio
 import os
 from typing import TYPE_CHECKING
 
-from csearch.models.constants import INDEX_STATUS_TICK_MS
+from csearch.models.constants import ELEVATED_ENV, INDEX_STATUS_TICK_MS
 from csearch.models.entities import EngineStatus
 from csearch.models.enums import BridgeEventType
 
@@ -28,6 +28,8 @@ class SessionViewModel:
         self._ctx = ctx
         self._s = ctx.services
         self.state = ctx.state
+        #: 只读模式的提示只弹一次，避免每次状态轮询都打扰
+        self._readonly_hinted = False
 
     # ------------------------------------------------------------------ 初始化
     async def init(self) -> None:
@@ -37,9 +39,27 @@ class SessionViewModel:
 
         status = await self._s.session.start_background()
         self.apply_engine_status(status)
+        config = self._s.config.load()
         self.state.engine_version = self._s.search.version
         self.state.bookmarks = self._s.bookmarks.load()
-        self.state.theme_mode = self._s.config.load().theme
+        self.state.theme_mode = config.theme
+
+        # 只读模式（有索引但拿不到卷句柄）→ **主动以管理员重启一次**。
+        #
+        # 为什么必须在启动时做（改前先读）：读不了 USN 就意味着索引永远停在落盘时刻，
+        # 用户新建/改名/删除的文件都不会出现 —— 而界面既不报错也不提示，用户只会
+        # 认为「搜索坏了」。这是本软件在普通权限下最容易被当成 BUG 的行为。
+        # ``ELEVATED_ENV`` 防止「用户点了 UAC 的取消 → 重启后仍非管理员 → 再弹」的死循环。
+        already_tried = bool(os.environ.get(ELEVATED_ENV))
+        if (
+            self.state.engine_readonly
+            and config.elevate_on_start
+            and not already_tried
+            and self._s.files.relaunch_elevated()
+        ):
+            self._s.toast("正在以管理员身份重启，以启用实时同步…")
+            asyncio.create_task(self._ctx.window.quit())
+            return
 
         # 索引构建是后台线程：这里常驻轮询进度，直到就绪（就绪后降为低频刷新计数）。
         asyncio.create_task(self.watch_index())
@@ -53,13 +73,21 @@ class SessionViewModel:
 
     # ------------------------------------------------------------------ 索引状态
     def apply_engine_status(self, status: EngineStatus) -> None:
-        """把引擎状态快照落到 UI 状态（字段整体替换触发状态栏/结果区重绘）。"""
+        """把引擎状态快照落到 UI 状态（字段整体替换触发状态栏/结果区重绘）。
+
+        只读模式（``ready`` 且 ``action == "elevate"``）会一次性提示用户：索引能搜，
+        但不跟随文件系统变更 —— 新建的文件不会出现，除非以管理员重启。
+        """
         self.state.engine_ok = status.available
         self.state.engine_ready = status.ready
         self.state.engine_msg = status.message
         self.state.engine_progress = status.progress
         self.state.engine_action = status.action
         self.state.engine_count = status.count
+        self.state.engine_readonly = status.ready and status.action == "elevate"
+        if self.state.engine_readonly and not self._readonly_hinted:
+            self._readonly_hinted = True
+            self._s.toast("索引为只读模式：新建的文件不会自动出现，点状态栏可提权重启")
 
     async def watch_index(self) -> None:
         """轮询索引构建进度；就绪的那一刻补一次搜索。

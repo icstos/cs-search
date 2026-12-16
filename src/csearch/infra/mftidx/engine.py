@@ -49,10 +49,20 @@ from csearch.models.entities import EngineStatus, QuerySpec, ResultItem, SearchO
 from csearch.models.errors import EngineUnavailableError
 
 #: 单次增量节拍最多应用的 USN 记录数（超出部分留给下一拍，游标会精确回退）
-USN_BATCH = 4000
+USN_BATCH = 8000
 
-#: 追赶积压时单拍最多读取的批次数（避免开机瞬间把界面卡在后台线程里）
-USN_CATCHUP_BATCHES = 8
+#: 追赶积压时单拍最多读取的批次数。系统性繁忙时日志每秒会长几千到几万条，
+#: 8 批（3.2 万条）在积压量大时要二十多拍才能追平，期间新建的文件只能排在队尾 ——
+#: 用户就会觉得「刚建的文件搜不到」。提到 24 批（约 19 万条/拍）后，积压基本一拍追平。
+USN_CATCHUP_BATCHES = 24
+
+#: 单拍追赶的时间预算（秒）：超过就交出 CPU，下一拍继续（避免长撮暂停阻塞落盘）
+USN_CATCHUP_BUDGET = 1.5
+
+
+#: 「积压已追平」的判定阈值（USN 字节数，约几百条记录）。留着这个松弛量是为了
+#: 避免和系统正在写入的记录较劲。
+USN_PENDING_SLACK = 65_536
 
 #: 索引最长的落盘间隔（秒）：内存里的增量只在落盘后才会被写入索引头游标，
 #: 这个间隔决定了「异常退出后需要回放的 USN 量」，也限制了崩溃丢失的窗口。
@@ -121,6 +131,8 @@ class VolumeRuntime:
     error: str = ""
     #: 上次把索引写盘的时刻（monotonic）；游标与内容都只在写盘时前进
     last_save: float = 0.0
+    #: 还有「关闭期间的积压」没追平：增量循环据此连续追赶（不停在 0.4s 节拍上）
+    pending: bool = False
     scanned: MftScan | None = field(default=None, repr=False)
 
 
@@ -274,16 +286,26 @@ class IndexManager:
         return True
 
     def _publish_ready(self) -> None:
-        """把「当前已就绪的卷」汇总成状态（多卷时可在中途先给一次就绪）。"""
+        """把「当前已就绪的卷」汇总成状态（多卷时可在中途先给一次就绪）。
+
+        只读（没有管理员权限、拿不到卷句柄）时**必须显式暴露出来**：这时索引能搜，
+        但完全不会跟随外部变更 —— 新建的文件永远不出现。以前这里只加一个「（只读）」
+        后缀，用户以为软件坏了。现在把 ``action`` 置成 ``elevate``，界面据此给出
+        「以管理员重启」入口（:func:`Controller.relaunch_elevated`）。
+        """
         live = [v for v in self.volumes if v.index is not None]
         count = sum(v.index.count for v in live)  # type: ignore[union-attr]
         volumes = "、".join(f"{v.root[0]}:" for v in live)
-        note = "（只读）" if live and all(v.readonly for v in live) else ""
+        readonly = bool(live) and all(v.readonly for v in live)
         self._set(
             ready=True,
-            message=f"{volumes} · {count:,} 项{note}",
+            message=(
+                f"{volumes} · {count:,} 项（只读：新增文件需管理员权限才能同步）"
+                if readonly
+                else f"{volumes} · {count:,} 项"
+            ),
             progress=1.0,
-            action="",
+            action="elevate" if readonly else "",
             count=count,
         )
 
@@ -322,9 +344,11 @@ class IndexManager:
                 runtime.journal_id = payload.journal_id
                 runtime.journal = journal
                 runtime.readonly = journal is None
+                # 追平「关闭期间的变更」**不在这里阻塞**：索引本身已经可用，先让界面
+                # 能搜（积压几十万条时干等十几秒才出结果，体验上就是「搜不到」）；
+                # 追平交给增量循环 —— 它对 pending 卷连续追赶，追完再回 0.4s 节拍。
+                runtime.pending = journal is not None
                 self._add_volume(runtime)
-                if journal is not None:
-                    self._catch_up(runtime, base, span)
                 return True
 
         if not self._offline and self._admin and journal is not None:
@@ -398,34 +422,76 @@ class IndexManager:
 
     # ------------------------------------------------------------------ 增量
     def _refresh_loop(self) -> None:
-        while not self._stop.wait(INDEX_REFRESH_TICK_MS / 1000):
+        """增量节拍：常态每 ``INDEX_REFRESH_TICK_MS`` 一拍；**有积压时不停顿连续追**。
+
+        为什么分开（改前先读）：启动时索引可能落后几十分钟的变更（几十万条 USN），
+        如果还按 0.4s 一拍、每拍 1.5s 预算地追，用户会觉得「新文件半天搜不到」。
+        所以只要还有 ``pending``（启动积压没追完）就立刻进入下一拍，把积压尽快消化完。
+        """
+        while True:
+            busy = False
             changed = False
+            flipped_readonly = False
             for runtime in self.volumes:
                 if runtime.index is None or runtime.readonly:
                     continue
+                if runtime.pending and self._caught_up(runtime):
+                    runtime.pending = False
                 try:
                     changed |= self._apply_usn(runtime)
                 except UsnError:
                     runtime.readonly = True  # 日志失效（被删除 / 重建）
+                    flipped_readonly = True
                 except OSError:
                     continue
+                if runtime.pending:
+                    busy = True
                 if runtime.index.needs_compaction or (
                     changed and time.monotonic() - runtime.last_save > SAVE_INTERVAL_SECONDS
                 ):
                     self._save_volume(runtime)
-            if changed:
-                count = sum(v.index.count for v in self.volumes if v.index is not None)
-                volumes = "、".join(f"{v.root[0]}:" for v in self.volumes if v.index)
-                self._set(count=count, message=f"{volumes} · {count:,} 项")
+            if changed or flipped_readonly:
+                self._publish_ready()
                 self._bump()
+            # 还在消化启动积压 → 不歇，立刻追下一拍（CPU 只在积压期间短暂吃满）
+            if busy:
+                if self._stop.is_set():
+                    return
+                continue
+            if self._stop.wait(INDEX_REFRESH_TICK_MS / 1000):
+                return
+
+    @staticmethod
+    def _caught_up(runtime: VolumeRuntime) -> bool:
+        """启动积压是否已追平（读一次日志末尾与游标比较）。
+
+        Args:
+            runtime: 卷运行时。
+
+        Returns:
+            True 表示剩余积压已在 ``USN_PENDING_SLACK`` 以内；读日志失败也返回 True
+            （无法判断时不要无限连跑，交回正常节拍）。
+        """
+        index = runtime.index
+        if index is None:
+            return True
+        try:
+            with open_volume_handle(runtime.root) as handle:
+                live = query_journal(handle)
+        except (UsnError, OSError):
+            return True
+        return live.next_usn - index.next_usn <= USN_PENDING_SLACK
 
     def _apply_usn(self, runtime: VolumeRuntime) -> bool:
         """读一批 USN 记录并就地更新索引；返回是否真的改动了内容。"""
         index = runtime.index
         assert index is not None
         applied = 0
+        deadline = time.monotonic() + USN_CATCHUP_BUDGET
         with open_volume_handle(runtime.root) as handle:
             for _ in range(USN_CATCHUP_BATCHES):
+                if time.monotonic() > deadline:
+                    break
                 next_usn, records = read_journal(
                     handle,
                     index.next_usn,
@@ -440,33 +506,6 @@ class IndexManager:
                 if len(records) < USN_BATCH:
                     break
         return applied > 0
-
-    def _catch_up(self, runtime: VolumeRuntime, base: float, span: float) -> None:
-        """启动时把关闭期间的变更追平（有上限，剩下的交给增量节拍）。"""
-        index = runtime.index
-        assert index is not None
-        try:
-            for _ in range(USN_CATCHUP_BATCHES):
-                with open_volume_handle(runtime.root) as handle:
-                    next_usn, records = read_journal(
-                        handle,
-                        index.next_usn,
-                        journal_id=index.journal_id,
-                        max_records=USN_BATCH,
-                    )
-                if not records:
-                    index.next_usn = next_usn
-                    break
-                self._apply_records(index, records)
-                index.next_usn = next_usn
-                self._set(
-                    progress=base + span * 0.9,
-                    message=f"{runtime.root} 追平索引变更…",
-                )
-                if len(records) < USN_BATCH:
-                    break
-        except (UsnError, OSError):
-            runtime.readonly = True
 
     def _apply_records(self, index: VolumeIndex, records: list[UsnRecord]) -> int:
         """把 USN 记录翻译成索引操作（增 / 删 / 改名 / 刷新大小时间）。

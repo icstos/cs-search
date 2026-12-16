@@ -13,7 +13,7 @@ from __future__ import annotations
 import ui
 
 from csearch.models.constants import MAX_LOADED
-from csearch.view.theme import FS, FW, ICON, danger
+from csearch.view.theme import FS, FW, ICON, SP, danger, sym_padding, warning
 from csearch.viewmodel.context import AppContext
 from csearch.viewmodel.state import AppState
 
@@ -51,7 +51,8 @@ def _right_text(state: AppState) -> str:
     if state.query.strip():
         return f"耗时 {state.elapsed_ms:.0f} ms"
     if state.engine_count:
-        return f"NTFS 索引 · {state.engine_count:,} 项"
+        suffix = " · 只读" if state.engine_readonly else ""
+        return f"NTFS 索引 · {state.engine_count:,} 项{suffix}"
     return "就绪"
 
 
@@ -59,11 +60,30 @@ def _tone(state: AppState) -> str:
     """状态点的语气：故障 / 进行中 / 正常 / 空闲。"""
     if not state.engine_ok:
         return "danger"
-    if not state.engine_ready or state.searching:
+    if not state.engine_ready or state.searching or state.engine_readonly:
         return "warning"
     if state.query.strip() or state.engine_count:
         return "success"
     return "neutral"
+
+
+def _readonly_button(ctx: AppContext) -> ui.Control:
+    """只读模式下的提权入口。
+
+    为什么要在状态栏直接给按钮（改前先读）：非管理员拿不到卷句柄，读不了 USN，
+    于是**新建的文件永远不会出现在结果里**。这不是崩溃，也没有报错，用户只会觉得
+    「搜不到东西」。把这个事实变成一条可点的动作，比只在文档里写清楚有用得多。
+    """
+    return ui.TextButton(
+        content="只读 · 提权刷新",
+        tooltip="以管理员身份重启后即可实时同步「新建 / 改名 / 删除」的文件",
+        style=ui.ButtonStyle(
+            color=warning(),
+            padding=sym_padding(SP["1"], SP["1"]),
+            shape=ui.StadiumBorder(),
+        ),
+        on_click=lambda e: ctx.actions.relaunch_elevated(),
+    )
 
 
 def _theme_button(ctx: AppContext) -> ui.Control:
@@ -105,11 +125,14 @@ def StatusBar(ctx: AppContext):
         )
 
     def _build() -> ui.Control:
+        actions = [_theme_button(ctx)]
+        if state.engine_readonly:
+            actions.insert(0, _readonly_button(ctx))
         return ui.StatusBar(
             summary=left,
             status=_status_text(),
             tone=tone,
-            actions=[_theme_button(ctx)],
+            actions=actions,
         )
 
-    return ui.use_memo(_build, [left, right, tone, mode])
+    return ui.use_memo(_build, [left, right, tone, mode, state.engine_readonly])

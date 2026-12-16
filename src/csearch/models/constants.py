@@ -7,6 +7,11 @@ from __future__ import annotations
 
 # --------------------------------------------------------------------- 应用元信息
 APP_TITLE = "CSearch - 极速文件搜索"
+#: 提权重启时传给子进程的标记。子进程看到它却仍非管理员 = 用户拒绝了 UAC，
+#: 此时不能再自动提权（否则 UAC 弹窗会无限循环）。
+ELEVATED_FLAG = "--elevated"
+#: 标记落到环境变量后，viewmodel 据此判断「本进程已经尝试过提权」
+ELEVATED_ENV = "CSEARCH_ELEVATED"
 # 正文/等宽字体交由 cs-ui 按运行平台选择（见 ui.core.fonts），应用不再自带字体资源
 ICON_ASSET = "icon_windows.ico"
 
@@ -70,7 +75,9 @@ CHUNK_RENDER_GAP = 0.01  # 分片之间让出的秒数
 # 索引内核是我们自己的一条流水线（$MFT 全量 + USN 增量），因此不需要「查询探针」：
 # 内核每次真正应用了变更就把 generation +1，viewmodel 只在 generation 变化时重查
 # 一页并原地补丁，空闲时零查询开销。
-INDEX_REFRESH_TICK_MS = 800  # USN 增量节拍
+# USN 增量节拍。取 400ms：一拍的成本是「打开卷句柄 + 一次 FSCTL_READ_USN_JOURNAL」，
+# 实测约 0.5~1ms，占单核 0.2%；换来的是新建/改名/删除在半秒内可见。
+INDEX_REFRESH_TICK_MS = 400
 INDEX_STATUS_TICK_MS = 600  # 索引构建进度的轮询节拍（UI 侧）
 SYNC_TICK_MS = 500  # viewmodel 检查 generation 的节拍
 

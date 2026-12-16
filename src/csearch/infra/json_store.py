@@ -81,6 +81,8 @@ class JsonConfigStore:
             start_hidden=bool(raw.get("start_hidden", False)),
             # 非法值（手改配置）一律退回跟随系统，不让界面卡在未知模式
             theme=theme if theme in THEME_MODES else DEFAULT_THEME,
+            # 手改成 "false"/0 都算关；缺省视为开（新用户直接拿到实时索引）
+            elevate_on_start=bool(raw.get("elevate_on_start", True)),
         )
 
     def save_window(self, geometry: WindowGeometry) -> None:
