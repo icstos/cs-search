@@ -103,6 +103,7 @@
 ```
 
 # TODO
+2026-12-16：修复「部分文件搜不到」——NTFS 一条记录多个 `$FILE_NAME`（硬链接）时只入库了优先命名空间的那一个（如 `System32\CodeIntegrity\driversipolicy.p7b`）；改为「一条 `$FILE_NAME` 一条条目」+ 扩展记录归并基记录 + 删掉会被增量推前的 `.cstate` 游标边车。索引格式升 v2，升级后首次启动自动重建。
 2026-10-31：基于 Everything 索引加速的文件与应用搜索（2026-12-14 换掉 EveryTools → pnqi，同日再换为自研 MFT + FRN 树内核）
 搜索网页：快捷键盘：Alt+Enter
 输入前缀 b + 内容搜索并浏览器书签。

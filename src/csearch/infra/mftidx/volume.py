@@ -219,6 +219,10 @@ class VolumeIndex:
         self._paths: dict[int, str] = {}
         self._perm: dict[tuple[str, bool], array] = {}
         self._dead_count = 0
+        #: 一个 FRN 对应多个名字（硬链接）时的槽位列表：体积/时间属于「记录」，
+        #: 组内任何一条被刷新，整组都要跟着变。只给真正多名字的 FRN 建列表
+        #: （真机约 3%），否则 120 万条目各建一个列表会白吃 100MB。
+        self._multi_frn: dict[int, list[int]] = {}
         #: 内容版本号：任何增删改 +1，用于失效「命中集缓存」与排序缓存
         self._version = 0
         self._match_cache: dict[tuple, array | None] = {}
@@ -275,9 +279,32 @@ class VolumeIndex:
 
         if progress is not None:
             progress("sort", 0, total, f"按文件名排序 {total:,} 条")
-        order = sorted(
-            range(total), key=lambda i: fold_name(scan.names[i].encode("utf-8", "replace"))
-        )
+        fold_cache = [
+            fold_name(scan.names[i].encode("utf-8", "replace")) for i in range(total)
+        ]
+        order = sorted(range(total), key=fold_cache.__getitem__)
+
+        # 去重：同一「父目录 + 折叠名字」只能有一条（MFT 里理论上不会重复，但多硬链接
+        # 的名字可能被基记录与扩展记录各报一次）。排序后重复项必然相邻，一遍扫掉。
+        par = scan.parent
+        unique: array = array("I")
+        group_fold: bytes | None = None
+        seen_parents: set[int] = set()
+        for src in order:
+            folded = fold_cache[src]
+            if folded != group_fold:
+                # 进入新的「同名组」：组内只有父目录可能重复，组内去重即可
+                group_fold = folded
+                seen_parents.clear()
+            parent = par[src]
+            if parent in seen_parents:
+                continue
+            seen_parents.add(parent)
+            unique.append(src)
+        dropped = total - len(unique)
+        if dropped:
+            total -= dropped
+        order = unique
 
         name, fold = index._name, index._fold
         for pos, src in enumerate(order):
@@ -422,6 +449,30 @@ class VolumeIndex:
             dirs[frn[slot]] = (parent[slot], label)
         self._dirs = dirs
         self._paths.clear()
+        self._build_multi_frn()
+
+    def _build_multi_frn(self) -> None:
+        """建立「一个 FRN 多个槽位」的映射（硬链接分组）。
+
+        做法：先把 FRN 数组排序找重复值（C 层排序，120 万条约 0.3s），只给重复的
+        FRN 建槽位列表，再一遍扫槽位归组。这样既不用给每条记录留一个列表，
+        又让 :meth:`touch` 能整组刷新体积与时间。
+        """
+        frn_arr = self._frn
+        ordered = sorted(frn_arr)
+        duplicates: set[int] = set()
+        prev = -1
+        for value in ordered:
+            if value == prev:
+                duplicates.add(value)
+            prev = value
+        del ordered
+        multi: dict[int, list[int]] = {}
+        if duplicates:
+            for slot, value in enumerate(frn_arr):
+                if value in duplicates:
+                    multi.setdefault(value, []).append(slot)
+        self._multi_frn = multi
 
     # ================================================================== 落盘
     def to_payload(self) -> tuple[binfmt.IndexPayload, list[bytes]]:
@@ -947,6 +998,9 @@ class VolumeIndex:
                 _Names(self._fold, self._fold_off, self._fold_len, self._order), folded
             )
             self._order.insert(pos, slot)
+            group = self._multi_frn.get(frn)
+            if group is not None:
+                group.append(slot)
             if is_dir:
                 self._dirs[frn] = (parent, name)
                 self._paths.clear()
@@ -989,13 +1043,18 @@ class VolumeIndex:
             slot = self._find_slot(parent, folded)
             if slot is None:
                 return False
-            if size >= binfmt.SIZE_MAX:
-                self._size[slot] = binfmt.SIZE_MAX
-                self._size_ext[slot] = size
-            else:
-                self._size[slot] = size
-                self._size_ext.pop(slot, None)
-            self._mtime[slot] = mtime_code & 0xFFFFFFFF
+            # 体积/时间属于「记录」而不是「名字」：同一个文件的多条硬链接条目要一起
+            # 刷新，否则从另一个链接路径看过去，体积会一直停在旧值。分组表只含真正
+            # 多名字的 FRN，绝大多数情况下这里就是 [slot] 一条。
+            targets = self._multi_frn.get(self._frn[slot]) or (slot,)
+            for target in targets:
+                if size >= binfmt.SIZE_MAX:
+                    self._size[target] = binfmt.SIZE_MAX
+                    self._size_ext[target] = size
+                else:
+                    self._size[target] = size
+                    self._size_ext.pop(target, None)
+                self._mtime[target] = mtime_code & 0xFFFFFFFF
             self._match_cache.clear()
             self._version += 1
             self._perm.pop(("pathrank", False), None)
@@ -1033,6 +1092,9 @@ class VolumeIndex:
             pos += 1
         self._dead[slot] = 1
         self._dead_count += 1
+        group = self._multi_frn.get(self._frn[slot])
+        if group is not None and slot in group:
+            group.remove(slot)
         self._version += 1
         self._match_cache.clear()
         frn = self._frn[slot]

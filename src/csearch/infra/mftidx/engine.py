@@ -54,8 +54,12 @@ USN_BATCH = 4000
 #: 追赶积压时单拍最多读取的批次数（避免开机瞬间把界面卡在后台线程里）
 USN_CATCHUP_BATCHES = 8
 
+#: 索引最长的落盘间隔（秒）：内存里的增量只在落盘后才会被写入索引头游标，
+#: 这个间隔决定了「异常退出后需要回放的 USN 量」，也限制了崩溃丢失的窗口。
+SAVE_INTERVAL_SECONDS = 120.0
+
 #: 引擎标识（状态栏展示用）
-ENGINE_VERSION = "mftidx 1.0"
+ENGINE_VERSION = "mftidx 1.1"
 
 
 def _interesting(record: UsnRecord) -> bool:
@@ -115,6 +119,8 @@ class VolumeRuntime:
     readonly: bool = False
     journal: JournalInfo | None = None
     error: str = ""
+    #: 上次把索引写盘的时刻（monotonic）；游标与内容都只在写盘时前进
+    last_save: float = 0.0
     scanned: MftScan | None = field(default=None, repr=False)
 
 
@@ -196,7 +202,7 @@ class IndexManager:
     def stop(self) -> None:
         self._stop.set()
         for vol in self.volumes:
-            self._save_state(vol)
+            self._save_volume(vol)
 
     def retry(self) -> None:
         """重新跑一遍初始化（上次可能因权限 / 占用失败）。"""
@@ -303,11 +309,10 @@ class IndexManager:
         if usable and journal is not None and payload.journal_id not in (0, journal.journal_id):
             usable = False  # 日志被重建过：旧索引与增量语义不再对齐
         if usable and payload is not None:
-            state = binfmt.load_state(path)
-            if state is not None and state[0] == serial and (
-                journal is None or state[1] == (journal.journal_id if journal else state[1])
-            ):
-                payload.next_usn = state[2]
+            # 游标只认索引头里的 next_usn：它和索引内容在同一次写盘里落定，天然一致。
+            # （早先另存一个 .cstate 边车，增量只改内存却把边车游标推前进，重启后
+            #  那段时间的变更就永久丢失 —— 真机上表现为「某个新目录连同子文件全部
+            #  消失、子文件路径退化成盘符根」。已删除该边车。）
             try:
                 runtime.index = VolumeIndex.from_payload(root, payload)
             except (ValueError, IndexError):
@@ -404,7 +409,9 @@ class IndexManager:
                     runtime.readonly = True  # 日志失效（被删除 / 重建）
                 except OSError:
                     continue
-                if runtime.index.needs_compaction:
+                if runtime.index.needs_compaction or (
+                    changed and time.monotonic() - runtime.last_save > SAVE_INTERVAL_SECONDS
+                ):
                     self._save_volume(runtime)
             if changed:
                 count = sum(v.index.count for v in self.volumes if v.index is not None)
@@ -432,8 +439,6 @@ class IndexManager:
                 index.next_usn = next_usn
                 if len(records) < USN_BATCH:
                     break
-        if applied or index.next_usn:
-            self._save_state(runtime)
         return applied > 0
 
     def _catch_up(self, runtime: VolumeRuntime, base: float, span: float) -> None:
@@ -460,7 +465,6 @@ class IndexManager:
                 )
                 if len(records) < USN_BATCH:
                     break
-            self._save_state(runtime)
         except (UsnError, OSError):
             runtime.readonly = True
 
@@ -529,24 +533,9 @@ class IndexManager:
         try:
             os.makedirs(self._dir, exist_ok=True)
             index.save(runtime.path)
-            self._save_state(runtime)
+            runtime.last_save = time.monotonic()
         except OSError as exc:
             runtime.error = f"写入索引失败：{exc}"
-
-    def _save_state(self, runtime: VolumeRuntime) -> None:
-        index = runtime.index
-        if index is None:
-            return
-        try:
-            os.makedirs(self._dir, exist_ok=True)
-            binfmt.save_state(
-                runtime.path,
-                serial=index.serial,
-                journal_id=index.journal_id,
-                next_usn=index.next_usn,
-            )
-        except OSError:
-            pass
 
     # ------------------------------------------------------------------ 查询
     def search(

@@ -39,7 +39,10 @@ from dataclasses import dataclass, field
 from csearch.infra.mftidx.codec import read_varint, write_varint
 
 MAGIC = b"CSIDX001"
-VERSION = 1
+#: 索引格式版本。**2**：条目语义从「一条 MFT 记录一条条目」改成「一个 $FILE_NAME 一条
+#: 条目」（多硬链接文件在每个链接目录下都要能搜到）。旧文件里缺少这些条目，读到版本
+#: 不符会返回 None，由引擎自动走全量重建 —— 这是升级后第一次启动需要管理员的原因。
+VERSION = 2
 HEADER_SIZE = 128
 #: 每个名字块包含的名字数：块内前置编码，块首独立（越小越好随机访问，越大越省空间）
 NAMES_PER_BLOCK = 32
@@ -306,43 +309,3 @@ def _decode_size_ext(data: bytes, expected: int) -> dict[int, int]:
     except (IndexError, ValueError):
         return out
     return out
-
-# --------------------------------------------------------------------- 状态边车
-STATE_MAGIC = b"CSSTATE1"
-STATE_SUFFIX = ".cstate"
-_STATE = struct.Struct("<8sQQq")
-
-
-def save_state(path: str, *, serial: int, journal_id: int, next_usn: int) -> None:
-    """把「卷序列号 / 日志 id / USN 游标」写到 24 字节边车文件。
-
-    为什么不写回主索引文件：主索引 20~30MB，每个增量节拍重写一次纯属浪费；
-    而 USN 游标必须频繁更新（否则重启后要从很久以前重放）。边车是定长二进制，
-    固定偏移原地覆盖。
-
-    Args:
-        path: 主索引路径（边车 = 同目录下同名 + ``.cstate``）。
-        serial: 卷序列号。
-        journal_id: USN 日志 id。
-        next_usn: 下次读取的起始 USN。
-
-    Raises:
-        OSError: 目录不可写。
-    """
-    with open(path + STATE_SUFFIX, "wb") as fh:
-        fh.write(_STATE.pack(STATE_MAGIC, serial, journal_id, next_usn))
-
-
-def load_state(path: str) -> tuple[int, int, int] | None:
-    """读边车：``(serial, journal_id, next_usn)``；缺失或损坏返回 ``None``。"""
-    try:
-        with open(path + STATE_SUFFIX, "rb") as fh:
-            raw = fh.read(_STATE.size)
-    except OSError:
-        return None
-    if len(raw) != _STATE.size:
-        return None
-    magic, serial, journal_id, next_usn = _STATE.unpack(raw)
-    if magic != STATE_MAGIC:
-        return None
-    return serial, journal_id, next_usn
