@@ -41,7 +41,14 @@ _TOOLTIPS = {"category": "文件分类", "time": "修改时间", "size": "文件
 
 
 def _regex_toggle(ctx: AppContext) -> ui.Control:
-    """正则开关：开启时用主色容器填充，关闭时是安静的描边胶囊。"""
+    """正则开关：开启时用主色容器填充，关闭时是安静的描边胶囊。
+
+    文字样式必须走 ``ui.text_style``：flet 下发 ``ButtonStyle.text_style`` 是**整体
+    替换**而不是合并，只写 size / weight 的样式会把主题里的 ``fontFamily`` 一并
+    清掉 —— 胶囊里的「正则」于是退回平台默认字体，和旁边的下拉不是同一套字，
+    切换开关时还会在「默认字体 w500」与「随包 Bold」之间跳一下。族名与回退链
+    由 cs-ui 按字重给出（开启态的 semibold 正好落到随包 Bold 字面）。
+    """
     on = ctx.state.use_regex
     return ui.TextButton(
         content="正则",
@@ -56,9 +63,8 @@ def _regex_toggle(ctx: AppContext) -> ui.Control:
             padding=sym_padding(SP["2"], SP["1"]),
             shape=ui.StadiumBorder(),
             side=ui.BorderSide(1, ACCENT if on else BORDER),
-            text_style=ui.TextStyle(
-                size=FS["small"],
-                weight=FW["semibold"] if on else FW["medium"],
+            text_style=ui.text_style(
+                "small", weight=FW["semibold"] if on else FW["medium"]
             ),
         ),
         on_click=lambda e: ctx.search.toggle_regex(),
