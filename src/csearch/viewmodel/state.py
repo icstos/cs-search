@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import ui
 
 from csearch.models.constants import (
+    CONTENT_CARD_COLUMNS,
     CONTENT_FLUSH_SECONDS,
     CONTENT_MAX_FILE_MB,
     DEFAULT_COL_WIDTHS,
@@ -67,6 +68,11 @@ class AppState:
     # ---- 选中（集合变更时整体替换以触发重绘） ----
     selected: set[int] = field(default_factory=set)
     anchor: int = -1
+
+    # ---- 内容搜索的命中卡片（每命中一处一张卡片，排在文件行下方） ----
+    card_columns: int = CONTENT_CARD_COLUMNS  # 每行卡片数（窗口缩放时由 columns.adapt 更新）
+    #: 已点过「展开全部」的文档（完整路径）：不展开时只显示前 CONTENT_CARD_PREVIEW 张
+    expanded_matches: set[str] = field(default_factory=set)
 
     # ---- 焦点导航（key 重挂载实现 autofocus 切换） ----
     focus: Focus = Focus.SEARCH

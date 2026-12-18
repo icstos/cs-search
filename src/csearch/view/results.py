@@ -16,8 +16,10 @@ flet 的 ``Observable`` 通知是**对象级**的——``state`` 上任何字段
 两层记忆化把它压下去：
 
 1. **行控件缓存**（``_build_rows``）：行的有效输入只有「行号 / 条目 / 运行次数 /
-   是否选中 / 各列宽度 / 主题模式」六项，任一不变就复用上一次那个**同一个控件对象**。
-   于是点击选中只新建 2 行，而不是 200 行；
+   是否选中 / 各列宽度 / 主题模式 / 搜索范围 / 该文档卡片是否展开 / 每行卡片数」——
+   任一不变就复用上一次那个**同一个控件对象**。于是点击选中、展开某篇的卡片
+   都只新建被改动的 1~2 项，而不是 200 项（内容模式一项 = 文件行 + 命中卡片网格）；
+   每张卡片只用 2 个控件（Container + 一个多 span 的 Text），不挂自己的手势。
 2. **整树记忆化**（``Results`` 里的第二个 ``use_memo``）：把返回给上层的整棵树缓存住。
    ``Component.update`` 是以 ``{"_b": <根控件>}`` 形式做 diff 的，这是个**单子字段的
    dataclass 字段**——会命中 diff 里的同一性短路，于是与结果列表无关的状态变化
@@ -31,26 +33,40 @@ import asyncio
 import ui
 
 from csearch.models.constants import (
+    CONTENT_CARD_BOTTOM_GAP,
+    CONTENT_CARD_GAP,
+    CONTENT_CARD_HEIGHT,
+    CONTENT_CARD_INSET,
+    CONTENT_CARD_TOP_GAP,
+    CONTENT_CARD_WIDTH,
     DEFAULT_COL_WIDTHS,
     HEADER_HEIGHT,
     ROW_HEIGHT,
     columns_for,
+    content_cards_visible,
+    content_toggle_label,
 )
-from csearch.models.entities import ResultItem
+from csearch.models.entities import MatchCard, ResultItem
 from csearch.view.bookmarks import BookmarksPanel
 from csearch.view.events import hover_entered, pointer_dx, pointer_position
 from csearch.view.icons import icon_for
 from csearch.view.scroller import results_list_ref
 from csearch.view.theme import (
     ACCENT,
+    ACCENT_BG,
     ALIGNMENT,
     BORDER,
+    CARD_BG,
+    CARD_BORDER,
+    CARD_ON_SELECTED_BG,
+    CARD_ON_SELECTED_BORDER,
     FAINT,
     FS,
     FW,
     HEADER,
     ICON,
     ON_SELECTED,
+    RAD,
     SELECTED_BG,
     SP,
     SUB_ON_SELECTED,
@@ -68,7 +84,8 @@ from csearch.viewmodel.context import AppContext
 from csearch.viewmodel.state import AppState
 
 # --------------------------------------------------------------------- 行控件缓存
-# 键 = (行号, id(条目), 运行次数, 是否选中, 各列宽度, 主题模式)；值 = (条目, 控件)
+# 键 = (行号, id(条目), 运行次数, 是否选中, 各列宽度, 主题模式, 搜索范围,
+#       该文档是否已展开全部卡片, 每行卡片数)；值 = (条目, 控件)
 # 值里持有条目强引用：既保证 id() 不会被回收后复用，也保证「同一条目」可校验。
 _row_cache: dict[tuple, tuple[ResultItem, ui.Control]] = {}
 
@@ -76,8 +93,9 @@ _row_cache: dict[tuple, tuple[ResultItem, ui.Control]] = {}
 def _widths_key(state: AppState) -> tuple[int, ...]:
     """当前生效的列宽（拖拽期间用低频快照，松手后对齐最终宽度）。
 
-    按当前搜索范围的列集取：内容范围多了「摘要 / 相关度」两列（没有「次数」），
-    宽度元组同时充当行缓存键的一部分，长度不同天然不会串缓存。
+    按当前搜索范围的列集取：内容范围是「名称 | 路径 | 大小 | 修改时间 | 相关度」
+    （无「次数」列；正文命中在文件行下方的卡片区，不占列）。宽度元组同时充当行
+    缓存键的一部分，长度不同天然不会串缓存（两套列共享同一个 col_widths 字典）。
     """
     widths = state.row_width_snap or state.col_widths
     return tuple(
@@ -112,17 +130,35 @@ def _build_rows(ctx: AppContext, widths: tuple[int, ...]) -> list[ui.Control]:
     selected = state.selected
     mode = _mode_key()
     scope = state.scope
+    expanded_paths = state.expanded_matches
+    card_columns = state.card_columns
     used: dict[tuple, tuple[ResultItem, ui.Control]] = {}
     rows: list[ui.Control] = []
 
     for index, item in enumerate(state.results):
-        key = (index, id(item), item.run_count, index in selected, widths, mode, scope)
+        key = (
+            index,
+            id(item),
+            item.run_count,
+            index in selected,
+            widths,
+            mode,
+            scope,
+            # 下面两项只对内容模式有意义（文件名模式下恒为 False / 无关）：
+            # 某篇「展开全部」→ 只有它那一项重建成更多卡片，其余行全部复用。
+            item.full_path in expanded_paths,
+            card_columns,
+        )
         cached = _row_cache.get(key)
         if cached is not None:
             used[key] = cached
             rows.append(cached[1])
             continue
-        control = _build_row(ctx, item, index)
+        control = (
+            _build_content_row(ctx, item, index)
+            if scope == "content"
+            else _build_row(ctx, item, index)
+        )
         used[key] = (item, control)
         rows.append(control)
 
@@ -132,8 +168,99 @@ def _build_rows(ctx: AppContext, widths: tuple[int, ...]) -> list[ui.Control]:
 
 
 # --------------------------------------------------------------------- 单行
+def _cell_content(
+    item: ResultItem, col: str, align: int, primary: str, secondary: str
+) -> ui.Control:
+    """单元格内容：输入（条目 / 列键 / 对齐 / 两档语义色）→ 控件，无状态纯函数。"""
+    if col == "name":
+        icon_name, icon_color = icon_for(item.name, item.is_folder)
+        return ui.Row(
+            spacing=SP["2"],
+            controls=[
+                ui.Icon(icon_name, size=ICON["md"], color=icon_color),
+                ui.Text(
+                    item.name,
+                    size=FS["body"],
+                    color=primary,
+                    no_wrap=True,
+                    expand=True,
+                    overflow=ui.TextOverflow.ELLIPSIS,
+                ),
+            ],
+        )
+    if col == "path":
+        return ui.Text(
+            item.path,
+            size=FS["small"],
+            color=secondary,
+            no_wrap=True,
+            overflow=ui.TextOverflow.ELLIPSIS,
+        )
+    if col == "size":
+        return ui.Text(
+            item.size_str,
+            size=FS["small"],
+            color=secondary,
+            text_align=TEXT_ALIGN[align],
+            no_wrap=True,
+        )
+    if col == "mtime":
+        return ui.Text(
+            item.date_str,
+            size=FS["small"],
+            color=secondary,
+            text_align=TEXT_ALIGN[align],
+            no_wrap=True,
+        )
+    if col == "rel":
+        # 相关度分量：命中词数 · 命中处数（处数 = 下方卡片数，与展开 / 折叠无关；
+        # 文件读不了（卡片为空）时退回索引里的词频）
+        hits = len(item.matches) or item.tf
+        return ui.Text(
+            f"{item.matched} 词 · {hits} 处" if item.matched else "",
+            size=FS["small"],
+            color=secondary,
+            text_align=TEXT_ALIGN[align],
+            no_wrap=True,
+        )
+    return ui.Text(  # run_count
+        str(item.run_count) if item.run_count else "",
+        size=FS["small"],
+        color=success() if item.run_count else FAINT,
+        weight=FW["semibold"] if item.run_count else FW["regular"],
+        text_align=TEXT_ALIGN[align],
+        no_wrap=True,
+    )
+
+
+def _row_cells(
+    ctx: AppContext, item: ResultItem, index: int, selected: bool
+) -> list[ui.Control]:
+    """文件行的各列单元格（每格各自挂手势 → 保留「按列分发双击」的既有语义）。"""
+    widths = ctx.state.row_width_snap or ctx.state.col_widths
+    primary = ON_SELECTED if selected else TEXT
+    secondary = SUB_ON_SELECTED if selected else TEXT_SUB
+    cells: list[ui.Control] = []
+    for col, _title, align in columns_for(ctx.state.scope):
+        width = widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
+        # 显式宽度：Column/Row 的松约束下不给宽度会收缩到内容尺寸，可点区域随之缩水
+        cells.append(
+            ui.GestureDetector(
+                mouse_cursor=ui.MouseCursor.CLICK,
+                on_tap=lambda e, c=col: ctx.selection.on_row_click(index, c),
+                content=ui.Container(
+                    width=width,
+                    padding=sym_padding(SP["2"], SP["1"]),
+                    alignment=ALIGNMENT[align],
+                    content=_cell_content(item, col, align, primary, secondary),
+                ),
+            )
+        )
+    return cells
+
+
 def _build_row(ctx: AppContext, item: ResultItem, index: int) -> ui.Control:
-    """构建单行控件（普通函数，由 _build_rows 按需调用）。
+    """构建文件名搜索的单行控件（普通函数，由 _build_rows 按需调用）。
 
     选中态 / 列宽的变化通过 _build_rows 的缓存键驱动单行重建，不再整批重建，
     因此这里可以放心地按「当前状态」直接构建。
@@ -146,99 +273,7 @@ def _build_row(ctx: AppContext, item: ResultItem, index: int) -> ui.Control:
     - 同一控件上 ``on_tap`` + ``on_double_tap`` 互斥会拖慢单击响应，故双击在
       ``on_row_click`` 里用手动时间窗判定。
     """
-    state = ctx.state
-    selected = index in state.selected
-    widths = state.row_width_snap or state.col_widths
-    primary = ON_SELECTED if selected else TEXT
-    secondary = SUB_ON_SELECTED if selected else TEXT_SUB
-
-    def _cell_content(col: str, align: int) -> ui.Control:
-        if col == "name":
-            icon_name, icon_color = icon_for(item.name, item.is_folder)
-            return ui.Row(
-                spacing=SP["2"],
-                controls=[
-                    ui.Icon(icon_name, size=ICON["md"], color=icon_color),
-                    ui.Text(
-                        item.name,
-                        size=FS["body"],
-                        color=primary,
-                        no_wrap=True,
-                        expand=True,
-                        overflow=ui.TextOverflow.ELLIPSIS,
-                    ),
-                ],
-            )
-        if col == "path":
-            return ui.Text(
-                item.path,
-                size=FS["small"],
-                color=secondary,
-                no_wrap=True,
-                overflow=ui.TextOverflow.ELLIPSIS,
-            )
-        if col == "size":
-            return ui.Text(
-                item.size_str,
-                size=FS["small"],
-                color=secondary,
-                text_align=TEXT_ALIGN[align],
-                no_wrap=True,
-            )
-        if col == "mtime":
-            return ui.Text(
-                item.date_str,
-                size=FS["small"],
-                color=secondary,
-                text_align=TEXT_ALIGN[align],
-                no_wrap=True,
-            )
-        if col == "snippet":
-            # 内容搜索的命中片段（无命中/文件名搜索时为空）
-            return ui.Text(
-                item.snippet or "—",
-                size=FS["small"],
-                color=secondary if item.snippet else FAINT,
-                no_wrap=True,
-                overflow=ui.TextOverflow.ELLIPSIS,
-            )
-        if col == "rel":
-            # 相关度分量：命中词数 · 词频合计（排序就是按这两项降序）
-            return ui.Text(
-                f"{item.matched} 词 · {item.tf} 次" if item.matched else "",
-                size=FS["small"],
-                color=secondary,
-                text_align=TEXT_ALIGN[align],
-                no_wrap=True,
-            )
-        return ui.Text(  # run_count
-            str(item.run_count) if item.run_count else "",
-            size=FS["small"],
-            color=success() if item.run_count else FAINT,
-            weight=FW["semibold"] if item.run_count else FW["regular"],
-            text_align=TEXT_ALIGN[align],
-            no_wrap=True,
-        )
-
-    def _cells() -> list[ui.Control]:
-        cells: list[ui.Control] = []
-        for col, _title, align in columns_for(state.scope):
-            width = widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
-            # 显式宽度：Column/Row 的松约束下不给宽度会收缩到内容尺寸，可点区域随之缩水
-            cells.append(
-                ui.GestureDetector(
-                    mouse_cursor=ui.MouseCursor.CLICK,
-                    on_tap=lambda e, c=col: ctx.selection.on_row_click(index, c),
-                    content=ui.Container(
-                        width=width,
-                        padding=sym_padding(SP["2"], SP["1"]),
-                        alignment=ALIGNMENT[align],
-                        content=_cell_content(col, align),
-                    ),
-                )
-            )
-        return cells
-
+    selected = index in ctx.state.selected
     return ui.GestureDetector(
         mouse_cursor=ui.MouseCursor.CLICK,
         on_tap=lambda e: ctx.selection.on_row_click(index),
@@ -246,7 +281,152 @@ def _build_row(ctx: AppContext, item: ResultItem, index: int) -> ui.Control:
         content=ui.Container(
             height=ROW_HEIGHT,
             bgcolor=SELECTED_BG if selected else ui.Colors.TRANSPARENT,
-            content=ui.Row(spacing=0, controls=_cells()),
+            content=ui.Row(spacing=0, controls=_row_cells(ctx, item, index, selected)),
+        ),
+    )
+
+
+# --------------------------------------------------------------------- 内容搜索：两行式结果
+def _build_content_row(ctx: AppContext, item: ResultItem, index: int) -> ui.Control:
+    """内容搜索结果的一项（两行）：第一行文件（表格列），第二行命中卡片网格。
+
+    整块（文件行 + 卡片区）用同一个选中底色与手势：选中的是「这个文件」，卡片上
+    单击 / 双击与文件行同义（双击打开文件，右键菜单也作用于这个文件）。
+    """
+    state = ctx.state
+    selected = index in state.selected
+    controls: list[ui.Control] = [
+        ui.Container(
+            height=ROW_HEIGHT,
+            content=ui.Row(spacing=0, controls=_row_cells(ctx, item, index, selected)),
+        )
+    ]
+    if item.matches:
+        controls.append(_match_cards(ctx, item, index, selected))
+    return ui.GestureDetector(
+        mouse_cursor=ui.MouseCursor.CLICK,
+        on_tap=lambda e: ctx.selection.on_row_click(index),
+        on_secondary_tap_down=lambda e: ctx.menu.open_row(index, *pointer_position(e)),
+        content=ui.Container(
+            bgcolor=SELECTED_BG if selected else ui.Colors.TRANSPARENT,
+            content=ui.Column(spacing=0, controls=controls),
+        ),
+    )
+
+
+def _match_cards(
+    ctx: AppContext, item: ResultItem, index: int, selected: bool
+) -> ui.Control:
+    """命中卡片区：每命中一处一张卡，按 ``state.card_columns`` 排成定宽网格。
+
+    折叠时只摆前 ``CONTENT_CARD_PREVIEW`` 张，剩余（含「展开全部」胶囊）靠点击
+    展开 —— 一篇文档命中几十处时（比如搜「测试」），全部铺开会把列表撑得没法看。
+    网格行数与 ``content_item_height`` 严格一致（定宽定高 + 同间距常量）。
+    """
+    state = ctx.state
+    expanded = item.full_path in state.expanded_matches
+    total = len(item.matches)
+    cells: list[ui.Control] = [
+        _match_card(card, selected)
+        for card in item.matches[: content_cards_visible(total, expanded)]
+    ]
+    label = content_toggle_label(total, expanded)
+    if label:
+        cells.append(_match_toggle(ctx, index, label, expanded, selected))
+    per_line = max(1, state.card_columns)
+    rows = [
+        ui.Row(spacing=CONTENT_CARD_GAP, controls=cells[i : i + per_line])
+        for i in range(0, len(cells), per_line)
+    ]
+    return ui.Container(
+        padding=ui.Padding(
+            CONTENT_CARD_INSET,
+            CONTENT_CARD_TOP_GAP,
+            CONTENT_CARD_INSET,
+            CONTENT_CARD_BOTTOM_GAP,
+        ),
+        content=ui.Column(spacing=CONTENT_CARD_GAP, controls=rows),
+    )
+
+
+def _match_card(card: MatchCard, selected: bool) -> ui.Control:
+    """一张命中卡片：行号 + 上下文片段（命中词主色加粗），悬停看完整片段。
+
+    卡片本身不挂手势 —— 它在外层的行手势范围内，点卡片 = 点这一行（选中 / 双击
+    打开 / 右键菜单都走同一套），而且每卡少两层控件（200 篇×多卡时这笔开销不小）。
+    行号与片段合成**一个** Text（不同样式的 TextSpan）——比「徽标 Text + 片段 Text」
+    再省一个控件，且行号与片段永远基线对齐。
+    """
+    accent = ON_SELECTED if selected else ACCENT
+    secondary = SUB_ON_SELECTED if selected else TEXT_SUB
+    return ui.Container(
+        width=CONTENT_CARD_WIDTH,
+        height=CONTENT_CARD_HEIGHT,
+        bgcolor=CARD_ON_SELECTED_BG if selected else CARD_BG,
+        border=ui.Border.all(
+            side=ui.BorderSide(1, CARD_ON_SELECTED_BORDER if selected else CARD_BORDER)
+        ),
+        border_radius=radius_all(RAD["sm"]),
+        padding=sym_padding(SP["2"], 0),
+        alignment=ALIGNMENT[-1],
+        tooltip=f"第 {card.line} 行 · {card.text}",
+        content=ui.Text(
+            spans=[
+                ui.TextSpan(
+                    f"L{card.line}  ",
+                    style=ui.TextStyle(
+                        size=FS["caption"], color=accent, weight=FW["semibold"]
+                    ),
+                ),
+                ui.TextSpan(card.before),
+                ui.TextSpan(
+                    card.hit,
+                    style=ui.TextStyle(color=accent, weight=FW["semibold"]),
+                ),
+                ui.TextSpan(card.after),
+            ],
+            size=FS["small"],
+            color=secondary,
+            no_wrap=True,
+            max_lines=1,
+            overflow=ui.TextOverflow.ELLIPSIS,
+        ),
+    )
+
+
+def _match_toggle(
+    ctx: AppContext, index: int, label: str, expanded: bool, selected: bool
+) -> ui.Control:
+    """卡片区末尾的「展开全部 N 处 / 收起」胶囊：点它才摆出这篇文档的全部卡片。"""
+    accent = ON_SELECTED if selected else ACCENT
+    return ui.GestureDetector(
+        mouse_cursor=ui.MouseCursor.CLICK,
+        on_tap=lambda e: ctx.search.toggle_matches(index),
+        content=ui.Container(
+            height=CONTENT_CARD_HEIGHT,
+            padding=sym_padding(SP["3"], 0),
+            bgcolor=CARD_ON_SELECTED_BG if selected else ACCENT_BG,
+            border_radius=radius_all(RAD["full"]),
+            alignment=ALIGNMENT[0],
+            tooltip="展开这篇文档的全部命中" if not expanded else "收起，只看前几处命中",
+            content=ui.Row(
+                spacing=SP["1"],
+                vertical_alignment=ui.CrossAxisAlignment.CENTER,
+                controls=[
+                    ui.Icon(
+                        ui.Icons.EXPAND_LESS if expanded else ui.Icons.EXPAND_MORE,
+                        size=ICON["md"],
+                        color=accent,
+                    ),
+                    ui.Text(
+                        label,
+                        size=FS["small"],
+                        color=accent,
+                        weight=FW["semibold"],
+                        no_wrap=True,
+                    ),
+                ],
+            ),
         ),
     )
 
@@ -535,8 +715,11 @@ def Results(ctx: AppContext):
             # 拖拽期间 col_widths 每帧都在变，若直接依赖它就会每帧整批重建所有行。
             # 生效列宽在拖拽时取低频快照（row_width_snap），松手才对齐最终值。
             widths_key,
-            # 切换搜索范围 → 列集变了（内容模式多「摘要 / 相关度」），行要重建
+            # 切换搜索范围 → 列集不同（内容模式是「相关度」而非「次数」），行要重建
             state.scope,
+            # 内容模式：命中卡片区的版面输入（展开的文档 / 每行卡片数）
+            state.expanded_matches,
+            state.card_columns,
             # 明暗切换要重算行的语义色（见 _mode_key）
             state.theme_mode,
         ],
@@ -586,13 +769,18 @@ def Results(ctx: AppContext):
         # 注意：ui.Scrollbar 是滚动条「配置对象」而非容器控件，必须通过 ListView 的
         # scroll= 属性传入；把它当控件包裹 content 会在挂载该分支时使组件 fiber 失效
         # （表现为结果列表首次渲染后永久冻结、不再随输入更新）。
+        #
+        # 行高：文件名模式每行定高（item_extent 让懒加载能精确估算滚动范围）；内容
+        # 模式每项还带命中卡片网格，高度随卡片数变 —— 不能给固定 item_extent，交给
+        # 客户端按实际高度排版（键盘跟随滚动的偏移由 ``SearchViewModel.row_offset``
+        # 用同一套 ``content_item_height`` 累加）。
         list_view = ui.ListView(
             ref=results_list_ref,
             controls=rows,
             expand=True,
             spacing=0,
             padding=ui.Padding(0, SP["1"], 0, SP["1"]),
-            item_extent=ROW_HEIGHT,  # 固定行高：懒加载精确估算滚动范围
+            item_extent=ROW_HEIGHT if state.scope != "content" else None,
             build_controls_on_demand=True,  # 虚拟构建，仅渲染可视行，长列表高性能
             scroll=ui.Scrollbar(
                 thumb_visibility=True, track_visibility=True, thickness=10
@@ -637,6 +825,7 @@ def Results(ctx: AppContext):
             rows,
             empty_query,
             state.scope,
+            state.card_columns,
             content_card,
             state.content_folders,
             state.engine_ok,

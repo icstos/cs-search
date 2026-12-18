@@ -67,6 +67,14 @@ SUB_ON_SELECTED = overlay(0.72, role=ui.Colors.ON_PRIMARY_CONTAINER)
 HOVER = state_layer("hover")  # 悬停底色（菜单项 / 卡片），0.08 与 flet 内置控件同值
 TRACK = state_layer("dragged")  # 列分隔条等中性线条：拖动档 0.16
 
+# --------------------------------------------------------------------- 命中卡片（内容搜索第二行）
+# 卡片是文件行下的一个小块：比列表面轻一档的容器底 + 细边。选中行里反过来用
+# 半透明的浅色层压在主色容器底上（同一个 ON_PRIMARY_CONTAINER 角色，先重再淡）。
+CARD_BG = ui.Colors.SURFACE_CONTAINER_LOW
+CARD_BORDER = BORDER
+CARD_ON_SELECTED_BG = overlay(0.10, role=ui.Colors.ON_PRIMARY_CONTAINER)
+CARD_ON_SELECTED_BORDER = overlay(0.28, role=ui.Colors.ON_PRIMARY_CONTAINER)
+
 # --------------------------------------------------------------------- 列对齐
 ALIGNMENT = {
     -1: ui.Alignment(-1, 0),

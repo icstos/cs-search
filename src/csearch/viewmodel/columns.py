@@ -18,6 +18,7 @@ from csearch.models.constants import (
     MAX_COL_WIDTH,
     MIN_COL_WIDTHS,
     columns_for,
+    content_card_columns,
 )
 
 if TYPE_CHECKING:
@@ -103,18 +104,24 @@ class ColumnsViewModel:
 
     # ------------------------------------------------------------------ 自适应
     def adapt(self) -> None:
-        """窗口缩放时按比例适配弹性列（名称 / 路径 / 摘要），固定列不变。
+        """窗口缩放时按比例适配弹性列（名称 / 路径），固定列不变；并刷新每行卡片数。
 
-        弹性列由当前搜索范围的列集推出：文件名模式是「名称 + 路径」，内容模式加上
-        「摘要」（宽屏下最值得吃宽度的就是它）；其余列（大小 / 时间 / 次数 / 相关度）
-        按各自拖好的宽度固定不变。
+        弹性列由当前搜索范围的列集推出：文件名与内容模式都是「名称 + 路径」（内容
+        模式的正文命中不占列，而是文件行下方的卡片区）；其余列（大小 / 时间 / 次数 /
+        相关度）按各自拖好的宽度固定不变。
+
+        卡片网格的每行卡片数（``state.card_columns``）也靠窗口宽算 —— 卡片定宽，
+        一行排几张完全由可用宽度决定（见 ``content_card_columns``）。
         """
         try:
             total = self._s.window.logical_width()
+            columns_now = content_card_columns(total)
+            if columns_now != self.state.card_columns:
+                self.state.card_columns = columns_now
             widths = self.state.col_widths
             columns = columns_for(self.state.scope)
             keys = {col for col, _, _ in columns}
-            flexible_cols = [c for c in ("name", "path", "snippet") if c in keys]
+            flexible_cols = [c for c in ("name", "path") if c in keys]
             fixed = 40 + sum(
                 widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
                 for col in keys

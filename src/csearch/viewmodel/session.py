@@ -10,7 +10,11 @@ import asyncio
 import os
 from typing import TYPE_CHECKING
 
-from csearch.models.constants import ELEVATED_ENV, INDEX_STATUS_TICK_MS
+from csearch.models.constants import (
+    ELEVATED_ENV,
+    INDEX_STATUS_TICK_MS,
+    content_card_columns,
+)
 from csearch.models.entities import EngineStatus
 from csearch.models.enums import BridgeEventType
 
@@ -53,6 +57,13 @@ class SessionViewModel:
         self.state.exclude_folders = list(config.exclude_folders)
         # 内容搜索：文件夹 / 选项回填，并同步给内容引擎（引擎已按配置初始化，幂等）
         self.state.content_folders = list(config.content_folders)
+        # 命中卡片网格：按当前窗口宽度算「一行几张卡片」（缩放时 columns.adapt 继续跟）
+        try:
+            self.state.card_columns = content_card_columns(
+                self._s.window.logical_width()
+            )
+        except Exception:  # noqa: BLE001 —— 只影响卡片排布密度，失败用默认值
+            pass
         self.state.content_max_file_mb = config.content_max_file_mb
         self.state.content_flush_seconds = config.content_flush_seconds
         self.state.content_max_mb_text = str(config.content_max_file_mb)

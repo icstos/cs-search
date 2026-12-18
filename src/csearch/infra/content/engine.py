@@ -35,6 +35,7 @@ from dataclasses import replace
 from csearch.infra.content import store, textio, tokenizer
 from csearch.infra.content.index import ContentIndex
 from csearch.infra.content.selector import DocumentSelector, TextDoc
+from csearch.infra.content.snippets import find_matches
 from csearch.infra.content.watcher import ChangeWatcher, Work
 from csearch.infra.mftidx.engine import MftIndexEngine, VolumeHandle, to_result_item
 from csearch.models.constants import (
@@ -42,12 +43,11 @@ from csearch.models.constants import (
     CONTENT_FLUSH_SECONDS,
     CONTENT_INDEX_SUFFIX,
     CONTENT_MAX_FILE_MB,
-    SNIPPET_RADIUS,
     SNIPPET_SCAN_BYTES,
     clean_folders,
     default_index_dir,
 )
-from csearch.models.entities import ContentStatus, QuerySpec, ResultItem, SearchOutcome
+from csearch.models.entities import ContentStatus, MatchCard, QuerySpec, ResultItem, SearchOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -510,7 +510,7 @@ class ContentIndexEngine:
         offset: int = 0,
         count: int = 200,
     ) -> SearchOutcome:
-        """内容搜索：分词 → 倒排求交 / 并 → 打分排序 → FRN 回查元数据 → 分页 + 摘要。
+        """内容搜索：分词 → 倒排求交 / 并 → 打分排序 → FRN 回查元数据 → 分页 + 命中卡片。
 
         Args:
             spec: 查询条件（关键词 + 结构化过滤；正则对内容搜索无效）。
@@ -520,7 +520,7 @@ class ContentIndexEngine:
             count: 一页条数。
 
         Returns:
-            :class:`SearchOutcome`：``rows`` 是本次区间的文档（含摘要与相关度分量），
+            :class:`SearchOutcome`：``rows`` 是本次区间的文档（含命中卡片与相关度分量），
             ``total`` 是全量命中数。
         """
         groups = tokenizer.parse_query(spec.keyword)
@@ -588,31 +588,18 @@ class ContentIndexEngine:
             item = items[(handle.root, slot)]
             item.matched = matched_count
             item.tf = tf_sum
-            item.snippet = self._snippet(item.full_path, terms)
+            item.matches = self._matches(item.full_path, terms)
             out.append(item)
         return SearchOutcome(rows=out, total=total)
 
     @staticmethod
-    def _snippet(path: str, terms: list[str]) -> str:
-        """命中片段：读文件开头一小段，取首个命中词条前后各一段（失败返回空串）。"""
+    def _matches(path: str, terms: list[str]) -> tuple[MatchCard, ...]:
+        """读文件开头一段，切出每处命中的卡片（读不了 / 无命中 → 空元组）。
+
+        只有当前页的文档会进来（与旧版「摘要」同一次读取）：位置不存在索引里，
+        查询期拿原文现切；失败只影响这一篇的卡片，不影响搜索本身。
+        """
         loaded = textio.load_text(path, SNIPPET_SCAN_BYTES)
         if loaded is None:
-            return ""
-        text = loaded[0]
-        if not text:
-            return ""
-        lowered = text.lower()
-        best_pos = -1
-        best_len = 0
-        for term in terms:
-            pos = lowered.find(term)
-            if pos >= 0 and (best_pos < 0 or pos < best_pos):
-                best_pos, best_len = pos, len(term)
-        if best_pos < 0:
-            return ""
-        start = max(0, best_pos - 2 * SNIPPET_RADIUS)
-        end = min(len(text), best_pos + best_len + 2 * SNIPPET_RADIUS)
-        piece = " ".join(text[start:end].split())
-        prefix = "…" if start > 0 else ""
-        suffix = "…" if end < len(text) else ""
-        return f"{prefix}{piece}{suffix}"
+            return ()
+        return find_matches(loaded[0], terms)

@@ -26,6 +26,7 @@ from csearch.models.constants import (
     RESULT_CHUNK,
     ROW_HEIGHT,
     SYNC_TICK_MS,
+    content_item_height,
 )
 from csearch.models.entities import QuerySpec, ResultItem, SearchOutcome
 from csearch.models.enums import DialogKind, Focus
@@ -38,16 +39,16 @@ if TYPE_CHECKING:
 def _row_key(row: ResultItem) -> tuple:
     """行的「可见身份」：覆盖全部参与渲染的输入（名称/图标由 full_path、is_folder 派生，
     体积/时间文案由 size、mtime 派生，次数列由 run_count 派生；内容搜索时还包括
-    摘要与相关度分量）。"""
+    命中卡片与相关度分量）。"""
     return (
         row.full_path,
         row.mtime,
         row.size,
         row.is_folder,
         row.run_count,
-        row.snippet,
         row.matched,
         row.tf,
+        row.matches,
     )
 
 
@@ -141,6 +142,7 @@ class SearchViewModel:
         self.state.results = []
         self.state.total = 0
         self.state.selected = set()
+        self.state.expanded_matches = set()
         self.state.last_query = None
         self.state.applied_gen = self._s.search.generation
         self.state.applied_cgen = self.state.content.generation
@@ -273,6 +275,7 @@ class SearchViewModel:
             )
         else:
             self.state.selected, self.state.anchor = set(), -1
+            self.state.expanded_matches = set()  # 新结果集：命中卡片的展开状态归零
 
     # ------------------------------------------------------------------ 增量加载
     def no_more_to_load(self) -> bool:
@@ -403,12 +406,27 @@ class SearchViewModel:
         if total_changed:
             self.state.total = outcome.total
 
+    # ------------------------------------------------------------------ 命中卡片展开
+    def toggle_matches(self, index: int) -> None:
+        """展开 / 收起某条结果的命中卡片（折叠时只显示前 CONTENT_CARD_PREVIEW 张）。
+
+        状态记在「完整路径」上（与选中同一思路）：结果集重排、增量同步原地补丁
+        之后，展开的那篇仍然认得出自己。
+        """
+        if not (0 <= index < len(self.state.results)):
+            return
+        path = self.state.results[index].full_path
+        expanded = set(self.state.expanded_matches)
+        if path in expanded:
+            expanded.discard(path)
+        else:
+            expanded.add(path)
+        self.state.expanded_matches = expanded
+
     # ------------------------------------------------------------------ 排序 / 过滤 / 正则
     def on_sort(self, column: str) -> None:
         if column == "run_count":
             return  # 运行次数为本地数据，不参与索引排序
-        if column == "snippet":
-            return  # 摘要是展示列，不参与排序
         if self.state.scope == "content" and column not in CONTENT_SORTABLE:
             return
         if self.state.sort_col == column:
@@ -461,8 +479,8 @@ class SearchViewModel:
             return
         try:
             if row is not None:
-                # 固定行高：把选中行滚到视口中部附近，并夹紧到最大范围避免越界回弹
-                offset = max(0, row * ROW_HEIGHT - 90)
+                # 把选中行滚到视口中部附近，并夹紧到最大范围避免越界回弹
+                offset = max(0.0, self.row_offset(row) - 90)
                 if self.state.max_ext > 0:
                     offset = min(offset, self.state.max_ext)
                 await target.scroll_to(offset)
@@ -474,6 +492,24 @@ class SearchViewModel:
                 await target.scroll_to(acc)
         except Exception:  # noqa: BLE001
             pass
+
+    def row_offset(self, row: int) -> float:
+        """第 ``row`` 项顶部的像素偏移（键盘跟随滚动用）。
+
+        文件名模式每行定高（``row * ROW_HEIGHT``）；内容模式每项下方还有命中卡片
+        网格，高度随卡片数与展开状态变 —— 用与视图同一套纯函数
+        （``content_item_height``）累加，两边永远对得上。
+        """
+        if self.state.scope != "content":
+            return float(row * ROW_HEIGHT)
+        expanded = self.state.expanded_matches
+        columns = self.state.card_columns
+        offset = 0
+        for item in self.state.results[:row]:
+            offset += content_item_height(
+                len(item.matches), item.full_path in expanded, columns
+            )
+        return float(offset)
 
     def on_scroll(self, pixels: float, max_extent: float, viewport: float) -> None:
         """列表滚动回调（view 提取滚轮参数后调用）。"""

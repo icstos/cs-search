@@ -187,10 +187,10 @@ CONTENT_DEBOUNCE_SECONDS = 0.6
 CONTENT_MAX_TERM_LEN = 48
 #: 词频饱和上限：4 bit 就能装进倒排表的低位，打分已足够区分相关度
 CONTENT_TF_MAX = 15
-#: 摘要回读：生成命中片段时每篇最多读开头这么多字节（避免为摘要整篇重读大文件）
+#: 命中片段回读：生成命中卡片时每篇最多读开头这么多字节（避免为片段整篇重读大文件）
 SNIPPET_SCAN_BYTES = 128 * 1024
-#: 摘要窗口：命中位置前后各取多少字符
-SNIPPET_RADIUS = 42
+#: 命中卡片里命中位置前后各取多少字符（一张卡片只有一行，取太长也会被截断）
+SNIPPET_RADIUS = 16
 
 
 def human_size(size: int) -> str:
@@ -266,8 +266,7 @@ DEFAULT_COL_WIDTHS: dict[str, int] = {
     "size": 90,
     "mtime": 140,
     "run_count": 70,
-    # 内容搜索用（内容模式的默认总宽 ≈ 窗口默认宽 1040）
-    "snippet": 300,
+    # 内容搜索用
     "rel": 96,
 }
 MIN_COL_WIDTHS: dict[str, int] = {
@@ -276,7 +275,6 @@ MIN_COL_WIDTHS: dict[str, int] = {
     "size": 60,
     "mtime": 80,
     "run_count": 50,
-    "snippet": 100,
     "rel": 60,
 }
 MAX_COL_WIDTH = 900
@@ -288,23 +286,79 @@ COLUMNS: list[tuple[str, str, int]] = [
     ("mtime", "修改时间", 0),
     ("run_count", "次数", 1),
 ]
-# 内容搜索的列：把「次数」换成「摘要」（命中片段）+「相关度」（命中词数 · 词频）。
+# 内容搜索的列：与文件名模式同一套列，但「次数」换成「相关度」（命中词数 · 命中处数）。
+# 正文命中不占列 —— 它是文件行下方的「命中卡片」区（见下方卡片布局段落）。
 # 两套列共用同一个 col_widths 字典（列键互不重名），切换范围不丢各自拖好的宽度。
 CONTENT_COLUMNS: list[tuple[str, str, int]] = [
     ("name", "名称", -1),
     ("path", "路径", -1),
-    ("snippet", "摘要", -1),
     ("size", "大小", 1),
     ("mtime", "修改时间", 0),
     ("rel", "相关度", 1),
 ]
-#: 内容搜索里可以点表头排序的列（``snippet`` 是展示列，点了不排序）
+#: 内容搜索里可以点表头排序的列（相关度按命中词数 + 词频）
 CONTENT_SORTABLE: frozenset[str] = frozenset({"name", "path", "size", "mtime", "rel"})
 
 
 def columns_for(scope: str) -> list[tuple[str, str, int]]:
     """当前搜索范围对应的列定义（``name`` 文件名 / ``content`` 内容）。"""
     return CONTENT_COLUMNS if scope == "content" else COLUMNS
+
+
+# --------------------------------------------------------------------- 内容搜索结果：命中卡片
+# 内容搜索的结果是「两行」：第一行是文件（上面的表格列），第二行是正文命中 —— 每命中
+# 一处一张卡片（命中词高亮 + 所在行号）。卡片**定宽定高**并按行排成网格，于是
+# 一项结果占多少像素可以直接算出来（``content_item_height``）：键盘跟随滚动与
+# 列表的滚动估算都无需先排版。
+CONTENT_CARD_WIDTH = 300      # 卡片宽（逻辑像素）
+CONTENT_CARD_HEIGHT = 30      # 卡片高
+CONTENT_CARD_GAP = 6          # 卡片之间的横 / 纵间距
+CONTENT_CARD_INSET = 12       # 卡片区相对文件行的左右缩进
+CONTENT_CARD_TOP_GAP = 2      # 文件行与卡片区的间距
+CONTENT_CARD_BOTTOM_GAP = 8   # 卡片区下沿与下一项之间的留白
+CONTENT_CARD_PREVIEW = 6      # 折叠时每篇文档展示的卡片数（再多就点「展开全部」）
+CONTENT_CARD_MAX = 200        # 每篇文档最多生成的卡片数（病态文档的兜底上限）
+CONTENT_CARD_COLUMNS = 3      # 每行卡片数（默认窗口宽 1040 下的值；窗口缩放时由 adapt 更新）
+
+
+def content_card_columns(width: float) -> int:
+    """窗口宽 → 每行能排几张卡片（至少 1 张）。"""
+    usable = float(width) - 2 * CONTENT_CARD_INSET
+    return max(
+        1, int((usable + CONTENT_CARD_GAP) // (CONTENT_CARD_WIDTH + CONTENT_CARD_GAP))
+    )
+
+
+def content_cards_visible(total: int, expanded: bool) -> int:
+    """当前展示的卡片数：折叠只给前 ``CONTENT_CARD_PREVIEW`` 张，展开给全部。"""
+    return total if expanded else min(total, CONTENT_CARD_PREVIEW)
+
+
+def content_toggle_label(total: int, expanded: bool) -> str:
+    """卡片区末尾「展开 / 收起」胶囊的文案；空串 = 不需要胶囊。"""
+    if total <= CONTENT_CARD_PREVIEW:
+        return ""
+    return "收起" if expanded else f"展开全部 {total} 处"
+
+
+def content_card_cells(total: int, expanded: bool) -> int:
+    """卡片区要占的格子数（含「展开 / 收起」那一格）。"""
+    return content_cards_visible(total, expanded) + (1 if total > CONTENT_CARD_PREVIEW else 0)
+
+
+def content_item_height(total: int, expanded: bool, columns: int) -> int:
+    """内容搜索一条结果的总高度：文件行 + 卡片网格（含「展开 / 收起」格）。"""
+    if total <= 0:
+        return ROW_HEIGHT
+    cells = content_card_cells(total, expanded)
+    lines = -(-cells // max(1, columns))  # 向上取整
+    return (
+        ROW_HEIGHT
+        + CONTENT_CARD_TOP_GAP
+        + lines * CONTENT_CARD_HEIGHT
+        + (lines - 1) * CONTENT_CARD_GAP
+        + CONTENT_CARD_BOTTOM_GAP
+    )
 
 # --------------------------------------------------------------------- 过滤器选项
 CATEGORIES: list[tuple[str, str]] = [

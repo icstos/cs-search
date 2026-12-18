@@ -16,6 +16,25 @@ from csearch.models.enums import WindowEventKind
 type BridgeEvent = dict[str, Any]
 
 
+@dataclass(frozen=True)
+class MatchCard:
+    """一条正文命中片段（内容搜索结果的第二行卡片，一处命中 = 一张卡）。
+
+    ``before`` / ``hit`` / ``after`` 是同一行里连续的三段（界面分别上色，命中词加粗）；
+    拼接起来就是完整卡片文案（悬挂提示也用它）。
+    """
+
+    line: int    # 命中所在行号（1 起）
+    before: str  # 命中前上下文（空白已折叠为单空格；行首被截断时以 … 开头）
+    hit: str     # 命中的原文片段
+    after: str   # 命中后上下文（行尾被截断时以 … 结尾）
+
+    @property
+    def text(self) -> str:
+        """整张卡片的纯文本（三段拼接）。"""
+        return f"{self.before}{self.hit}{self.after}"
+
+
 @dataclass
 class ResultItem:
     """单条搜索结果（size_str/date_str 预计算，渲染零开销）。"""
@@ -31,9 +50,9 @@ class ResultItem:
     date_str: str
     run_count: int = 0  # 本地运行历史次数（SQLite）
     # ---- 以下仅在「内容搜索」时有值（文件名搜索保持默认空值，不影响现有渲染） ----
-    snippet: str = ""    # 命中片段（命中位置前后各一段，无命中为空）
     matched: int = 0     # 命中的查询词数（相关度第一维）
     tf: int = 0          # 命中词频合计（相关度第二维）
+    matches: tuple[MatchCard, ...] = ()  # 命中卡片：每处命中一张（最多 CONTENT_CARD_MAX 张）
 
 
 @dataclass(frozen=True)

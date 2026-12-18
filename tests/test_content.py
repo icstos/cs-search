@@ -5,8 +5,9 @@
     python -m unittest tests.test_content -v
 
 覆盖：编码识别与二进制防护 → 分词 / 查询解析 → 倒排内存索引 → ``.csctx`` 读写 →
-FRN 索引的内容辅助（FRN→槽位 / 子树 / 候选筛选 / 过滤）→ 内容引擎的启动对齐、
-增量更新（改 / 删 / 目录事件整卷复核）、重启加载与范围变更。
+命中卡片（snippets）/ 卡片布局（高度可复算）→ FRN 索引的内容辅助（FRN→槽位 / 子树 /
+候选筛选 / 过滤）→ 内容引擎的启动对齐、增量更新（改 / 删 / 目录事件整卷复核）、
+重启加载与范围变更 → 视图模型的“展开全部”状态切换。
 
 引擎测试用 ``FakeCatalog`` 代替真实的 ``MftIndexEngine``（不需要卷句柄）：卷索引用
 ``VolumeIndex.from_scan`` 从一份合成 ``MftScan`` 构建，文件放在系统临时目录里。
@@ -30,6 +31,7 @@ if str(_SRC) not in sys.path and (_SRC / "csearch").exists():
 from csearch.infra.content import store, textio, tokenizer  # noqa: E402
 from csearch.infra.content.engine import ContentIndexEngine  # noqa: E402
 from csearch.infra.content.index import ContentIndex, make_stamp  # noqa: E402
+from csearch.infra.content.snippets import find_matches  # noqa: E402
 from csearch.infra.mftidx.engine import VolumeHandle  # noqa: E402
 from csearch.infra.mftidx.mft import FLAG_DIR, ROOT_FRN, MftScan  # noqa: E402
 from csearch.infra.mftidx.volume import VolumeIndex  # noqa: E402
@@ -74,6 +76,171 @@ class TokenizerTests(unittest.TestCase):
         from csearch.models.constants import CONTENT_TF_MAX
 
         self.assertEqual(counts["alpha"], CONTENT_TF_MAX)
+
+
+class SnippetTests(unittest.TestCase):
+    """命中卡片（``snippets.find_matches``）：每处命中一张卡，重叠的并成一处。"""
+
+    def test_each_occurrence_becomes_a_card_with_line(self) -> None:
+        text = "alpha and beta\nalpha again\nalpha"
+        cards = find_matches(text, ["alpha"])
+        self.assertEqual([card.line for card in cards], [1, 2, 3])
+        self.assertEqual([card.hit for card in cards], ["alpha"] * 3)
+
+    def test_overlapping_cjk_bigrams_merge_into_one_card(self) -> None:
+        # 「内容搜索」在词表里是 内容 / 容搜 / 搜索 三段 bigram：一次出现 = 一张卡
+        cards = find_matches("前面内容搜索后面", ["内容", "容搜", "搜索"])
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0].hit, "内容搜索")
+        self.assertEqual(cards[0].before, "前面")
+        self.assertEqual(cards[0].after, "后面")
+
+    def test_repeated_term_stays_two_cards(self) -> None:
+        # 同一词条挨着重复（搜「搜索」碰到「搜索搜索」）是两次命中，不该并成一张
+        cards = find_matches("搜索搜索", ["搜索"])
+        self.assertEqual([card.hit for card in cards], ["搜索", "搜索"])
+        # 两段短语连写：每段各一张（同一处不会重复收同一个词）
+        cards = find_matches("内容搜索内容搜索", ["内容", "搜索"])
+        self.assertEqual([card.hit for card in cards], ["内容搜索", "内容搜索"])
+
+    def test_ascii_term_needs_word_boundary(self) -> None:
+        # 索引里的 ASCII 词是整词：不能把 category 里的 cat 也算一命中
+        cards = find_matches("category vs cat", ["cat"])
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0].hit, "cat")
+
+    def test_case_insensitive_and_original_text_kept(self) -> None:
+        cards = find_matches("Alpha\nalpha", ["alpha"])
+        self.assertEqual([card.hit for card in cards], ["Alpha", "alpha"])
+
+    def test_context_is_clipped_and_collapsed(self) -> None:
+        text = "x" * 100 + " needle " + "y" * 100
+        card = find_matches(text, ["needle"], radius=10)[0]
+        self.assertTrue(card.before.startswith("…"))
+        self.assertTrue(card.after.endswith("…"))
+        self.assertNotIn("\n", card.text)
+        self.assertIn("needle", card.text)
+
+    def test_limit_caps_cards(self) -> None:
+        self.assertEqual(len(find_matches("a a a a a", ["a"], limit=2)), 2)
+        self.assertEqual(len(find_matches("a a a a a", ["a"])), 5)
+
+    def test_empty_inputs(self) -> None:
+        self.assertEqual(find_matches("", ["a"]), ())
+        self.assertEqual(find_matches("abc", []), ())
+        self.assertEqual(find_matches("abc", ["zzz"]), ())
+
+
+class ContentCardLayoutTests(unittest.TestCase):
+    """卡片的定宽网格：高度可复算（视图与滚动偏移用同一套纯函数）。"""
+
+    def test_card_columns_follow_width(self) -> None:
+        from csearch.models.constants import CONTENT_CARD_COLUMNS, content_card_columns
+
+        self.assertEqual(content_card_columns(1040), CONTENT_CARD_COLUMNS)
+        self.assertGreaterEqual(content_card_columns(760), 1)
+        self.assertGreater(content_card_columns(1600), content_card_columns(1040))
+
+    def test_visible_and_toggle_label(self) -> None:
+        from csearch.models.constants import (
+            CONTENT_CARD_PREVIEW,
+            content_cards_visible,
+            content_toggle_label,
+        )
+
+        self.assertEqual(content_cards_visible(3, False), 3)
+        self.assertEqual(content_cards_visible(20, False), CONTENT_CARD_PREVIEW)
+        self.assertEqual(content_cards_visible(20, True), 20)
+        self.assertEqual(content_toggle_label(3, False), "")
+        self.assertEqual(content_toggle_label(20, False), "展开全部 20 处")
+        self.assertEqual(content_toggle_label(20, True), "收起")
+
+    def test_item_height_matches_grid(self) -> None:
+        from csearch.models.constants import (
+            CONTENT_CARD_BOTTOM_GAP,
+            CONTENT_CARD_GAP,
+            CONTENT_CARD_HEIGHT,
+            CONTENT_CARD_PREVIEW,
+            CONTENT_CARD_TOP_GAP,
+            ROW_HEIGHT,
+            content_card_cells,
+            content_item_height,
+        )
+
+        self.assertEqual(content_item_height(0, False, 3), ROW_HEIGHT)
+        total = CONTENT_CARD_PREVIEW + 1  # 卡片 + 「展开」胶囊 = 7 格 → 3 行
+        cells = content_card_cells(total, False)
+        self.assertEqual(cells, 7)
+        lines = -(-cells // 3)
+        expected = (
+            ROW_HEIGHT
+            + CONTENT_CARD_TOP_GAP
+            + lines * CONTENT_CARD_HEIGHT
+            + (lines - 1) * CONTENT_CARD_GAP
+            + CONTENT_CARD_BOTTOM_GAP
+        )
+        self.assertEqual(content_item_height(total, False, 3), expected)
+        # 展开后卡片数变多 → 高度只增不减
+        self.assertGreaterEqual(content_item_height(30, True, 3), expected)
+
+
+class MatchToggleTests(unittest.TestCase):
+    """视图模型：「展开全部」按完整路径记状态；滚动偏移与卡片网格高度一致。"""
+
+    @staticmethod
+    def _vm(results):
+        from types import SimpleNamespace
+
+        from csearch.viewmodel.search import SearchViewModel
+        from csearch.viewmodel.state import AppState
+
+        state = AppState()
+        state.scope = "content"
+        state.results = results
+        return SimpleNamespace(state=state, services=SimpleNamespace()), SearchViewModel(
+            SimpleNamespace(state=state, services=SimpleNamespace())
+        )
+
+    @staticmethod
+    def _item(path: str, matches: int):
+        from csearch.models.entities import MatchCard, ResultItem
+
+        cards = tuple(
+            MatchCard(line=index + 1, before="", hit="x", after="")
+            for index in range(matches)
+        )
+        return ResultItem(
+            name=os.path.basename(path),
+            path=os.path.dirname(path),
+            full_path=path,
+            size=1,
+            mtime=None,
+            is_folder=False,
+            ext=".txt",
+            size_str="1 B",
+            date_str="",
+            matches=cards,
+        )
+
+    def test_toggle_matches_by_path(self) -> None:
+        ns, vm = self._vm([self._item("C:/a.txt", 20), self._item("C:/b.txt", 2)])
+        state = ns.state
+        vm.toggle_matches(0)
+        self.assertEqual(state.expanded_matches, {"C:/a.txt"})
+        vm.toggle_matches(0)
+        self.assertEqual(state.expanded_matches, set())
+        vm.toggle_matches(9)  # 越界：无操作
+        self.assertEqual(state.expanded_matches, set())
+
+    def test_row_offset_follows_card_grid(self) -> None:
+        from csearch.models.constants import content_item_height
+
+        ns, vm = self._vm([self._item("C:/a.txt", 20), self._item("C:/b.txt", 0)])
+        columns = ns.state.card_columns
+        self.assertEqual(vm.row_offset(0), 0.0)
+        self.assertEqual(vm.row_offset(1), content_item_height(20, False, columns))
+        ns.state.expanded_matches = {"C:/a.txt"}
+        self.assertEqual(vm.row_offset(1), content_item_height(20, True, columns))
 
 
 class IndexStoreTests(unittest.TestCase):
@@ -308,8 +475,16 @@ class ContentEngineTests(unittest.TestCase):
         self.assertEqual(result.total, 3)
         self.assertEqual({row.name for row in result.rows}, {"a.txt", "b.md", "c.log"})
         for row in result.rows:
-            self.assertTrue(row.snippet)
+            self.assertTrue(row.matches)
             self.assertGreaterEqual(row.matched, 1)
+        by_name = {row.name: row for row in result.rows}
+        self.assertEqual(len(by_name["a.txt"].matches), 1)
+        self.assertEqual(by_name["a.txt"].matches[0].hit, "Python")
+
+    def test_cards_for_cjk_query(self) -> None:
+        rows = {row.name: row for row in self._search("搜索").rows}
+        self.assertEqual(rows["a.txt"].matches[0].hit, "搜索")
+        self.assertEqual(rows["a.txt"].matches[0].line, 1)
 
     def test_cjk_query_and_or(self) -> None:
         self.assertEqual(self._search("内容搜索").total, 2)  # a.txt + d.txt
