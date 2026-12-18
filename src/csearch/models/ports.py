@@ -71,6 +71,7 @@ class SearchEngine(Protocol):
         time_range: str,
         size_range: str,
         regex: bool = False,
+        exclude: tuple[str, ...] = (),
     ) -> QuerySpec: ...
 
     def search(
@@ -115,6 +116,10 @@ class ConfigStore(Protocol):
     def save_hotkey(self, hotkey: str) -> None: ...
 
     def save_theme(self, theme: str) -> None: ...
+
+    def save_realtime_search(self, enabled: bool) -> None: ...
+
+    def save_exclude_folders(self, folders: list[str]) -> None: ...
 
 
 @runtime_checkable
@@ -239,6 +244,17 @@ class ScrollTarget(Protocol):
     """结果列表滚动目标：由 view 层注册，viewmodel 只调用抽象方法。"""
 
     async def scroll_to(self, offset: float) -> None: ...
+
+
+@runtime_checkable
+class FolderPicker(Protocol):
+    """系统文件夹选择框：viewmodel 只 ``await`` 路径结果，不接触控件。
+
+    由 view 层注册实现（cs-ui 的 ``FileDialog``）：系统目录框是客户端原生窗口，
+    异步返回，取消时得到 ``None``（取消不是错误）。
+    """
+
+    async def pick(self, *, title: str = "") -> str | None: ...
 
 
 # ===================================================================== 工厂端口

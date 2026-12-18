@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 from csearch.infra.mftidx import binfmt
 from csearch.infra.mftidx.codec import MINUTE_BITS
-from csearch.infra.mftidx.mft import FLAG_DIR, MftScan
+from csearch.infra.mftidx.mft import FLAG_DIR, ROOT_FRN, MftScan
 from csearch.models.constants import CATEGORY_EXTS
 from csearch.models.entities import QuerySpec
 
@@ -228,6 +228,18 @@ class VolumeIndex:
         self._match_cache: dict[tuple, array | None] = {}
         #: (命中集 id, 列, 方向, 版本) → 命中集的全序数组（翻页 / 滚动复用）
         self._page_cache: dict[tuple, array] = {}
+        # ---- 搜索排除的文件夹（查询期过滤，索引内容不变）
+        #: 上次展开用的排除配置（tuple 可直接比较）
+        self._exclude_cfg: tuple[str, ...] = ()
+        #: 上次展开时的目录树版本（见 ``_dirs_version``）
+        self._exclude_tree_version = -1
+        #: 被排除的目录 FRN 集合：排除目录自身 + 它的全部后代目录。命中集过滤时
+        #: 只看「条目的父目录在不在这里」→ O(1) 判定，不必逐条拼路径。
+        self._excluded_dirs: set[int] = set()
+        #: 目录树版本：目录增 / 删（含改名）才 +1。**文件写盘触发的 touch 不 +1**——
+        #: 排除集合按它缓存，若跟着 _version 走，系统一忙每次查询都要重算 45ms 的
+        #: 子树展开，搜索耗时就会从 1ms 跳到 50ms。
+        self._dirs_version = 0
 
     # ================================================================== 只读属性
     @property
@@ -449,6 +461,7 @@ class VolumeIndex:
             dirs[frn[slot]] = (parent[slot], label)
         self._dirs = dirs
         self._paths.clear()
+        self._dirs_version += 1
         self._build_multi_frn()
 
     def _build_multi_frn(self) -> None:
@@ -525,11 +538,12 @@ class VolumeIndex:
         """按查询条件筛出命中槽位（**按名称序升序**）。
 
         Args:
-            spec: 查询条件（关键词 / 分类 / 时间 / 大小 / 正则）。
+            spec: 查询条件（关键词 / 分类 / 时间 / 大小 / 正则 / 排除文件夹）。
             now_seconds: 当前时间戳（时间过滤「今天 / 本周 / 本月 / 本年」的基准）。
 
         Returns:
             命中槽位数组；``None`` 表示「全部条目都命中」（避免物化 120 万项）。
+            ``spec.exclude`` 非空时不会再返回 ``None``（排除后至少得是数组）。
         """
         with self._lock:
             key = (
@@ -538,6 +552,7 @@ class VolumeIndex:
                 spec.time_range,
                 spec.size_range,
                 spec.regex,
+                spec.exclude,
                 self._version,
             )
             if key in self._match_cache:
@@ -548,6 +563,8 @@ class VolumeIndex:
                 tokens = parse_tokens(spec.keyword)
                 hits = self._token_hits(tokens) if tokens else None
             result = self._apply_filters(hits, spec, now_seconds)
+            if spec.exclude:
+                result = self._apply_excludes(result, spec.exclude)
             # 只留最近一次：翻页 / 重绘会连续问同一个 spec，命中集不必重算
             self._match_cache.clear()
             self._match_cache[key] = result
@@ -733,6 +750,120 @@ class VolumeIndex:
                     if value < lo_size or value > hi_size:
                         continue
                 out.append(slot)
+        return out
+
+    # ------------------------------------------------------------------ 排除文件夹
+    def _apply_excludes(
+        self, hits: array | None, folders: tuple[str, ...]
+    ) -> array | None:
+        """从命中集里剔掉「排除文件夹」自身及其全部子项。
+
+        为什么不逐条拼路径要比前缀：命中集动辄几十万条，拼路径一条就是一次父链
+        上溯；而「某条目的父目录是不是排除目录的后代」在目录树上是**不随查询变**的
+        —— 把它一次性展开成 FRN 集合，过滤时就只剩一次 set 成员判定。
+
+        Args:
+            hits: 命中槽位集（``None`` = 全部条目）。
+            folders: 规范化的排除路径（别的卷的路径在这里被忽略）。
+
+        Returns:
+            剔除后的命中槽位集（名称序不变，可直接分页）；没配排除时原样返回。
+        """
+        self._ensure_excludes(folders)
+        excluded = self._excluded_dirs
+        if not excluded:
+            return hits
+        if ROOT_FRN in excluded:
+            # 整个卷都被排除（手改配置写成 C:\）：直接空命中，不再逐条比
+            return array("I")
+        parent = self._parent
+        frn = self._frn
+        flags = self._flags
+        source: Iterable[int] = self._order if hits is None else hits
+        out = array("I")
+        append = out.append
+        for slot in source:
+            if parent[slot] in excluded:
+                continue
+            # 排除目录自身那一条：它的父目录不一定也在被排除的子树里。
+            # 只对目录查一次：文件 FRN 不可能等于目录 FRN，多一次判定白废时间。
+            if flags[slot] & FLAG_DIR and frn[slot] in excluded:
+                continue
+            append(slot)
+        return out
+
+    def _ensure_excludes(self, folders: tuple[str, ...]) -> None:
+        """按当前排除配置展开「被排除的目录 FRN 集合」（缓存到目录树变化为止）。
+
+        展开是一次全目录树遍历（C: 20.6 万目录 ≈ 45ms），只在「用户改了排除列表」
+        「目录树变了」两种情况下做 —— 文件写盘不算，见 ``_dirs_version`` 的说明。
+        """
+        if (
+            folders == self._exclude_cfg
+            and self._exclude_tree_version == self._dirs_version
+        ):
+            return
+        roots: set[int] = set()
+        for folder in folders:
+            frn = self._resolve_dir_frn(folder)
+            if frn is not None:
+                roots.add(frn)
+        self._excluded_dirs = self._expand_subtree(roots) if roots else set()
+        self._exclude_cfg = folders
+        self._exclude_tree_version = self._dirs_version
+
+    def _resolve_dir_frn(self, folder: str) -> int | None:
+        """排除路径 → 本卷内该目录的 FRN；不在本卷 / 找不到 → ``None``。
+
+        沿路径逐级下钻：每一级用「父 FRN + 名字」在名称序里二分（``_find_slot``），
+        所以判定只花几微秒，不用遍历目录树。路径大小写不敏感（Windows 语义）。
+
+        Args:
+            folder: 规范化后的绝对路径（如 ``D:\\cstos\\projects``）。
+
+        Returns:
+            目录 FRN；卷根返回 ``ROOT_FRN``。
+        """
+        root_key = self.root.rstrip("\\").casefold()  # "C:\\" -> "c:"
+        key = folder.casefold()
+        if key == root_key or key == root_key + "\\":
+            return ROOT_FRN
+        prefix = root_key + "\\"
+        if not key.startswith(prefix):
+            return None
+        parent = ROOT_FRN
+        for part in key[len(prefix) :].split("\\"):
+            if not part:
+                continue
+            slot = self._find_slot(parent, part.encode("utf-8", "replace"))
+            if slot is None or not (self._flags[slot] & FLAG_DIR):
+                return None
+            parent = self._frn[slot]
+        return parent
+
+    def _expand_subtree(self, roots: set[int]) -> set[int]:
+        """把排除根目录 FRN 扩成「子树里全部目录 FRN」（含根自身）。
+
+        做法：单趟把 ``_dirs``（目录 FRN → (父 FRN, 名字)）读成「父 → 子列表」，
+        再从根做一次 BFS。只走目录（20 万级），不碰 120 万条文件名。
+
+        Args:
+            roots: 排除根目录的 FRN 集合。
+
+        Returns:
+            根自身 + 所有后代目录的 FRN 集合。
+        """
+        children: dict[int, list[int]] = {}
+        for frn, (parent, _label) in self._dirs.items():
+            children.setdefault(parent, []).append(frn)
+        out: set[int] = set()
+        stack = list(roots)
+        while stack:
+            cur = stack.pop()
+            if cur in out:
+                continue
+            out.add(cur)
+            stack.extend(children.get(cur, ()))
         return out
 
     def _size_of(self, slot: int) -> int:
@@ -1004,6 +1135,7 @@ class VolumeIndex:
             if is_dir:
                 self._dirs[frn] = (parent, name)
                 self._paths.clear()
+                self._dirs_version += 1  # 目录树变了：排除子树缓存失效
             self._perm.clear()
             self._match_cache.clear()
             self._version += 1
@@ -1101,6 +1233,7 @@ class VolumeIndex:
         if self._flags[slot] & FLAG_DIR and frn in self._dirs:
             del self._dirs[frn]
             self._paths.clear()
+            self._dirs_version += 1  # 目录树变了：排除子树缓存失效
         self._perm.clear()
 
 

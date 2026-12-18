@@ -75,6 +75,7 @@ class JsonConfigStore:
         )
         hotkey = str(raw.get("hotkey", DEFAULT_HOTKEY)).strip() or DEFAULT_HOTKEY
         theme = str(raw.get("theme", DEFAULT_THEME)).strip().lower()
+        raw_exclude = raw.get("exclude_folders")
         return AppConfig(
             window=geo,
             hotkey=hotkey,
@@ -83,6 +84,14 @@ class JsonConfigStore:
             theme=theme if theme in THEME_MODES else DEFAULT_THEME,
             # 手改成 "false"/0 都算关；缺省视为开（新用户直接拿到实时索引）
             elevate_on_start=bool(raw.get("elevate_on_start", True)),
+            # 实时搜索：缺省视为开（输入即搜是默认体验）
+            realtime_search=bool(raw.get("realtime_search", True)),
+            # 排除列表：只收非空字符串项，规范化与去重在 ConfigService 里做
+            exclude_folders=[
+                item.strip()
+                for item in (raw_exclude if isinstance(raw_exclude, list) else [])
+                if isinstance(item, str) and item.strip()
+            ],
         )
 
     def save_window(self, geometry: WindowGeometry) -> None:
@@ -98,6 +107,16 @@ class JsonConfigStore:
     def save_theme(self, theme: str) -> None:
         raw = _load(_CFG_PATH)
         raw["theme"] = theme
+        _save(_CFG_PATH, raw)
+
+    def save_realtime_search(self, enabled: bool) -> None:
+        raw = _load(_CFG_PATH)
+        raw["realtime_search"] = bool(enabled)
+        _save(_CFG_PATH, raw)
+
+    def save_exclude_folders(self, folders: list[str]) -> None:
+        raw = _load(_CFG_PATH)
+        raw["exclude_folders"] = list(folders)
         _save(_CFG_PATH, raw)
 
 

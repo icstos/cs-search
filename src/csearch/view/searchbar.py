@@ -214,15 +214,18 @@ def SearchBar(ctx: AppContext):
                     ),
                     _icon_action(
                         ui.Icons.REFRESH,
-                        "刷新 (F5)",
+                        # 实时搜索关掉后，刷新按钮就是「搜」的唯一鼠标入口，提示要说清
+                        "搜索 (Enter / F5)"
+                        if not state.realtime_search
+                        else "刷新 (F5)",
                         lambda e: asyncio.create_task(
                             ctx.search.run_search(keep_selection=True)
                         ),
                     ),
                     _icon_action(
                         ui.Icons.SETTINGS,
-                        "设置全局热键",
-                        lambda e: ctx.settings.open_hotkey(),
+                        "设置",
+                        lambda e: ctx.settings.open(),
                     ),
                 ],
             ),
@@ -239,5 +242,6 @@ def SearchBar(ctx: AppContext):
             state.category,
             state.time_range,
             state.size_range,
+            state.realtime_search,
         ],
     )

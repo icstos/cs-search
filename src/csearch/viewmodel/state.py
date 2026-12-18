@@ -72,6 +72,13 @@ class AppState:
     hover_col: str | None = None      # 鼠标悬停的分隔条列
     row_width_snap: dict[str, int] | None = None  # 行重建节流快照（拖拽时低频更新）
 
+    # ---- 设置（来自 config.json，启动时由 session 回填） ----
+    settings_tab: str = "general"       # 设置对话框左侧大项：general / appearance / search
+    #: 实时搜索（输入即搜）。关掉后输入不自动搜，等回车 / 刷新（F5）才搜。
+    realtime_search: bool = True
+    #: 搜索排除的文件夹（规范化完整路径）。丢进 QuerySpec.exclude → 内核查询期过滤。
+    exclude_folders: list[str] = field(default_factory=list)
+
     # ---- 对话框（None = 关闭；删除无需确认，直接移入回收站） ----
     dialog: DialogKind | None = None
     bm_edit_id: str | None = None

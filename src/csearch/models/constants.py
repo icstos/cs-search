@@ -63,6 +63,42 @@ def default_index_dir() -> str:
         os.path.expanduser("~"), "AppData", "Local"
     )
     return os.path.join(base, "CSearch", "index")
+
+# --------------------------------------------------------------------- 排除文件夹
+
+def normalize_folder_path(path: str) -> str:
+    r"""把用户给的文件夹路径规范成入库形态：反斜杠、去尾斜杠、去引号空格。
+
+    为什么要统一形态（改前先读）：同一个目录会被好几种写法送进来 —— 目录框给
+    ``C:\foo``、手改配置写 ``C:/foo/``、粘带引号的 ``"C:\foo"``，不规范化的
+    结果是「同一个目录」在列表里出现两条，引擎的路径比对也会各认各的。规范化是
+    纯字符串处理，不读盘（目录当下存不存在由调用方自己判）。
+
+    Args:
+        path: 原始路径文本（可以为空）。
+
+    Returns:
+        规范化后的路径；空输入返回空串。盘符根（``C:\``）保留尾部反斜杠 ——
+        它就是目录名的一部分，去掉后就不成其为根了。
+    """
+    import ntpath
+
+    text = (path or "").strip().strip('"').strip("'").strip()
+    if not text:
+        return ""
+    normalized = ntpath.normpath(text.replace("/", "\\"))
+    # ntpath.normpath("C:") 得到 ``C:``（盘符相对路径写法），补回反斜杠成卷根
+    if len(normalized) == 2 and normalized.endswith(":"):
+        normalized += "\\"
+    return normalized
+
+
+def is_volume_root(path: str) -> bool:
+    r"""是否整卷根目录（``C:\``）—— 排除它等于把整个盘清空，设置里不允许。"""
+    normalized = normalize_folder_path(path)
+    return len(normalized) == 3 and normalized.endswith(":\\")
+
+
 # 结果落地分片大小 / 批间让出秒数。
 # 每新增一行控件，flet 都要为它及其子树做一次注册（_configure_dataclass），实测约
 # 0.9ms/行；片数越多，「整体重走一遍列表」的次数就越多，总开销随之上升。实测 200 条

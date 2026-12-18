@@ -55,8 +55,11 @@ class SearchService:
         time_range: str,
         size_range: str,
         regex: bool = False,
+        exclude: tuple[str, ...] = (),
     ) -> QuerySpec:
-        return self._engine.build_query(keyword, category, time_range, size_range, regex)
+        return self._engine.build_query(
+            keyword, category, time_range, size_range, regex, exclude
+        )
 
     # ------------------------------------------------------------------ 分页检索
     async def search_page(

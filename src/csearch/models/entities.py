@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -42,6 +42,10 @@ class QuerySpec:
     time_range: str = "any"
     size_range: str = "any"
     regex: bool = False
+    #: 搜索排除的文件夹（规范化的完整路径，见 ``normalize_folder_path``）：这些目录自身
+    #: 及其全部子项都不进结果。进 spec 而不是存在引擎里，是因为它参与 ``last_query``
+    #: 的比较（排除列表变了 → 条件变了 → 要重查），也直接成为内核命中缓存的键。
+    exclude: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,6 +108,11 @@ class AppConfig:
     #: 于是索引只能读不能更新 —— **新建的文件永远不会出现在结果里**。为这个体验
     #: 付一次 UAC 是划算的；不想提权的用户可以在 config.json 里关掉。
     elevate_on_start: bool = True
+    #: 是否启用「实时搜索」（输入即搜）。默认开：输入防抖后自动搜索；
+    #: 关掉后只能由回车 / 刷新（F5）触发搜索（存量的大结果集不会被打断）。
+    realtime_search: bool = True
+    #: 搜索排除的文件夹（规范化完整路径）。这些目录自身及其全部子项不出现在结果里。
+    exclude_folders: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

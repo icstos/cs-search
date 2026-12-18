@@ -18,6 +18,27 @@ from csearch.view.statusbar import StatusBar
 from csearch.viewmodel.context import AppContext, set_current
 
 
+class FileFolderPicker:
+    """把 cs-ui 的 ``FileDialog`` 适配成 viewmodel 的 FolderPicker 端口。
+
+    系统目录选择框是客户端的原生窗口（异步、可取消），viewmodel 只 ``await`` 一个
+    路径字符串、并不认识 FileDialog；这里就是那条唯一的桥。
+    """
+
+    __slots__ = ("_dialog",)
+
+    def __init__(self, dialog: ui.FileDialog) -> None:
+        self._dialog = dialog
+
+    async def pick(self, *, title: str = "") -> str | None:
+        """弹系统目录框；用户取消返回 ``None``；框打不开时抛 ``RuntimeError``。"""
+        try:
+            chosen = await self._dialog.pick_directory(title=title)
+        except ui.FileDialogError as exc:
+            raise RuntimeError(str(exc)) from exc
+        return str(chosen) if chosen is not None else None
+
+
 def _subscribe_ui_state(ctx: AppContext) -> None:
     """把根组件挂到 ``ctx.state`` 的变更通知上（**全局重绘的总开关**）。
 
@@ -51,6 +72,10 @@ def App():
     set_current(ctx)  # 供页面级事件（键盘 / 窗口）在组件树之外回调
     # 注册滚动端口：viewmodel 只持有 ScrollTarget 抽象，不接触 ListView 控件
     ctx.services.scroll = ListViewScroller(results_list_ref)
+    # 注册文件夹选择端口：FileDialog 必须在页面上下文里构造（use_ref 只建一份），
+    # 否则它的 flet 服务永远挂不到页上（点「添加文件夹」会报“未挂到页面”）
+    file_dialog_ref = ui.use_ref(ui.FileDialog)
+    ctx.services.folder_picker = FileFolderPicker(file_dialog_ref.current)
 
     tasks: dict[str, asyncio.Task] = {}
 

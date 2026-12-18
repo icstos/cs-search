@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from csearch.models.ports import (
     EventBus,
+    FolderPicker,
     Notifier,
     Screen,
     ScrollTarget,
@@ -45,6 +46,7 @@ class Services:
     # ---- 由 view 层注册的运行时端口 ----
     notifier: Notifier | None = None       # 轻提示（SnackBar）
     scroll: ScrollTarget | None = None     # 结果列表滚动
+    folder_picker: FolderPicker | None = None  # 系统文件夹选择框（排除列表用）
 
     # ---- 跨组件一次性运行时标记 ----
     select_on_focus: bool = False  # 唤回窗口时全选搜索框内容

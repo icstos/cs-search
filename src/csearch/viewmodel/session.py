@@ -43,6 +43,9 @@ class SessionViewModel:
         self.state.engine_version = self._s.search.version
         self.state.bookmarks = self._s.bookmarks.load()
         self.state.theme_mode = config.theme
+        # 设置项从配置回填：实时搜索开关与排除列表（排除列表进 QuerySpec → 内核过滤）
+        self.state.realtime_search = config.realtime_search
+        self.state.exclude_folders = list(config.exclude_folders)
 
         # 只读模式（有索引但拿不到卷句柄）→ **主动以管理员重启一次**。
         #

@@ -16,9 +16,9 @@ class DialogKind(StrEnum):
     """模态对话框种类（None = 全部关闭）。"""
 
     BOOKMARK = "bookmark"
-    HOTKEY = "hotkey"
     SIZE = "size"
     RUN_COUNT = "run_count"
+    SETTINGS = "settings"
 
 
 class MenuKind(StrEnum):

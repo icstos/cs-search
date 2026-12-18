@@ -698,6 +698,7 @@ class MftIndexEngine:
         time_range: str,
         size_range: str,
         regex: bool = False,
+        exclude: tuple[str, ...] = (),
     ) -> QuerySpec:
         return QuerySpec(
             keyword=keyword.strip(),
@@ -705,6 +706,7 @@ class MftIndexEngine:
             time_range=time_range,
             size_range=size_range,
             regex=regex,
+            exclude=tuple(exclude),
         )
 
     def search(

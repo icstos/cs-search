@@ -26,7 +26,7 @@ from csearch.models.constants import (
     ROW_HEIGHT,
     SYNC_TICK_MS,
 )
-from csearch.models.entities import ResultItem, SearchOutcome
+from csearch.models.entities import QuerySpec, ResultItem, SearchOutcome
 from csearch.models.enums import DialogKind, Focus
 from csearch.models.errors import EngineUnavailableError
 
@@ -87,6 +87,11 @@ class SearchViewModel:
         if not value.strip():
             self._clear_results()  # 搜索框无内容：清空结果（结果区展示书签）
             return
+        if not self.state.realtime_search:
+            # 实时搜索关：只记下输入，等 Enter / F5 / 刷新按钮再搜。
+            # 不清空已有结果（用户可能只是在看当前这页）；屏幕上方留旧结果，
+            # 直到手动搜索为止 —— 与「输入即搜」的区别只在何时触发重查。
+            return
         self._debounce_task = asyncio.create_task(self._debounced())
 
     async def _debounced(self) -> None:
@@ -131,6 +136,21 @@ class SearchViewModel:
         self.state.max_ext = 0.0
 
     # ------------------------------------------------------------------ 搜索主流程
+    def current_spec(self) -> QuerySpec:
+        """当前条件对应的 QuerySpec（排除列表也进 spec，参与 ``last_query`` 比较）。
+
+        排除列表变化后要能靠 ``state.last_query != current_spec()`` 认出「条件变了」
+        （回车重查 / 同步重查都靠这个判别），所以它必须跟着穿进来，不能只看关键词。
+        """
+        return self._s.search.build_query(
+            self.state.query,
+            self.state.category,
+            self.state.time_range,
+            self.state.size_range,
+            self.state.use_regex,
+            tuple(self.state.exclude_folders),
+        )
+
     async def run_search(self, *, keep_selection: bool = False) -> None:
         if not self.state.engine_ok or not self.state.engine_ready:
             status = await self._s.search.check_status()
@@ -138,13 +158,7 @@ class SearchViewModel:
             if not status.available or not status.ready:
                 self.state.searching = False
                 return
-        spec = self._s.search.build_query(
-            self.state.query,
-            self.state.category,
-            self.state.time_range,
-            self.state.size_range,
-            self.state.use_regex,
-        )
+        spec = self.current_spec()
         if not spec.keyword:
             self.state.searching = False
             self.state.results = []
@@ -422,13 +436,7 @@ class SearchViewModel:
             return
         # 取消防抖中的旧任务，避免其与回车搜索竞争导致结果被 seq 守卫丢弃
         self.cancel_pending_debounce()
-        current = self._s.search.build_query(
-            self.state.query,
-            self.state.category,
-            self.state.time_range,
-            self.state.size_range,
-            self.state.use_regex,
-        )
+        current = self.current_spec()
         if self.state.searching or not self.state.results or self.state.last_query != current:
             await self.run_search()
         if not self.state.results:
