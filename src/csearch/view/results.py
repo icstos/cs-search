@@ -457,7 +457,9 @@ def _content_card(
             )
         )
     if actions:
-        controls.append(ui.Row(spacing=SP["2"], controls=actions))
+        controls.append(
+            ui.Row(alignment=ui.MainAxisAlignment.CENTER, controls=actions)
+        )
     return ui.Container(
         expand=True,
         bgcolor=SURFACE,

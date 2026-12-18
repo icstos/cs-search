@@ -22,10 +22,13 @@ from csearch.models.constants import (
     DEFAULT_HOTKEY,
     DEFAULT_THEME,
     THEME_MODES,
+    roaming_appdata_dir,
 )
 from csearch.models.entities import AppConfig, Bookmark, WindowGeometry
 
-_DIR = Path(os.environ.get("APPDATA", Path.home())) / "CSearch"
+#: 配置 / 书签目录：%APPDATA%/CSearch。环境变量缺失时用 Windows 真实目录兜底（
+#: 不能退回主目录 —— 那会读到另一份空配置，看上去就是「设置里的内容搜索文件夹丢了」）
+_DIR = Path(roaming_appdata_dir()) / "CSearch"
 _CFG_PATH = _DIR / "config.json"
 _BM_PATH = _DIR / "bookmarks.json"
 

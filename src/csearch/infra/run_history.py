@@ -9,14 +9,17 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-_DIR = Path(os.environ.get("APPDATA", Path.home())) / "CSearch"
+from csearch.models.constants import roaming_appdata_dir
+
+#: 数据库目录（%APPDATA%/CSearch）：环境变量缺失时用 Windows 真实目录兜底，详见
+#: ``constants.roaming_appdata_dir``（否则会落到主目录、读到另一份空库）
+_DIR = Path(roaming_appdata_dir()) / "CSearch"
 _DB_PATH = _DIR / "runs.db"
 
 _lock = threading.Lock()

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import os
+
 # --------------------------------------------------------------------- 应用元信息
 APP_TITLE = "CSearch - 极速文件搜索"
 #: 提权重启时传给子进程的标记。子进程看到它却仍非管理员 = 用户拒绝了 UAC，
@@ -55,14 +57,38 @@ DEBOUNCE_MS = 120  # 输入防抖毫秒数（索引端首屏 <5ms，防抖是主
 INDEX_FILE_SUFFIX = ".csidx"
 
 
+def local_appdata_dir() -> str:
+    """本地应用数据目录（``%LOCALAPPDATA%``）。
+
+    为什么不能直接 ``os.environ.get("LOCALAPPDATA", Path.home())``（改前先读）：某些
+    启动环境（Git Bash、部分终端 / 代理进程）不传 ``LOCALAPPDATA`` / ``APPDATA``，
+    旧兜底直接落到用户主目录 —— 同一台机器上会读到另一份「空配置」（内容文件夹、
+    书签、窗口几何全丢），表现为「设置里配好的文件夹不生效」。兜底改拼 Windows
+    的真实目录 ``%USERPROFILE%\\AppData\\Local``，与变量存在时完全等价。
+    """
+    base = os.environ.get("LOCALAPPDATA")
+    if base:
+        return base
+    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    return os.path.join(profile, "AppData", "Local")
+
+
+def roaming_appdata_dir() -> str:
+    """漫游应用数据目录（``%APPDATA%``）—— 配置 / 书签 / 运行历史都在它下面。
+
+    与 :func:`local_appdata_dir` 同一套兜底：环境变量缺失时拼
+    ``%USERPROFILE%\\AppData\\Roaming``，不能退回主目录本身。
+    """
+    base = os.environ.get("APPDATA")
+    if base:
+        return base
+    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    return os.path.join(profile, "AppData", "Roaming")
+
+
 def default_index_dir() -> str:
     """索引目录（不依赖 UI / 平台模块，便于测试覆盖）。"""
-    import os
-
-    base = os.environ.get("LOCALAPPDATA") or os.path.join(
-        os.path.expanduser("~"), "AppData", "Local"
-    )
-    return os.path.join(base, "CSearch", "index")
+    return os.path.join(local_appdata_dir(), "CSearch", "index")
 
 # --------------------------------------------------------------------- 排除文件夹
 
