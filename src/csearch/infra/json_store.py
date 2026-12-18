@@ -16,7 +16,13 @@ from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any
 
-from csearch.models.constants import DEFAULT_HOTKEY, DEFAULT_THEME, THEME_MODES
+from csearch.models.constants import (
+    CONTENT_FLUSH_SECONDS,
+    CONTENT_MAX_FILE_MB,
+    DEFAULT_HOTKEY,
+    DEFAULT_THEME,
+    THEME_MODES,
+)
 from csearch.models.entities import AppConfig, Bookmark, WindowGeometry
 
 _DIR = Path(os.environ.get("APPDATA", Path.home())) / "CSearch"
@@ -76,6 +82,7 @@ class JsonConfigStore:
         hotkey = str(raw.get("hotkey", DEFAULT_HOTKEY)).strip() or DEFAULT_HOTKEY
         theme = str(raw.get("theme", DEFAULT_THEME)).strip().lower()
         raw_exclude = raw.get("exclude_folders")
+        raw_content = raw.get("content_folders")
         return AppConfig(
             window=geo,
             hotkey=hotkey,
@@ -92,6 +99,18 @@ class JsonConfigStore:
                 for item in (raw_exclude if isinstance(raw_exclude, list) else [])
                 if isinstance(item, str) and item.strip()
             ],
+            # 内容搜索文件夹 / 选项：规范化与范围夹紧在 ConfigService 里做
+            content_folders=[
+                item.strip()
+                for item in (raw_content if isinstance(raw_content, list) else [])
+                if isinstance(item, str) and item.strip()
+            ],
+            content_max_file_mb=_as_int(
+                raw.get("content_max_file_mb"), CONTENT_MAX_FILE_MB
+            ),
+            content_flush_seconds=_as_int(
+                raw.get("content_flush_seconds"), CONTENT_FLUSH_SECONDS
+            ),
         )
 
     def save_window(self, geometry: WindowGeometry) -> None:
@@ -117,6 +136,15 @@ class JsonConfigStore:
     def save_exclude_folders(self, folders: list[str]) -> None:
         raw = _load(_CFG_PATH)
         raw["exclude_folders"] = list(folders)
+        _save(_CFG_PATH, raw)
+
+    def save_content(
+        self, folders: list[str], max_file_mb: int, flush_seconds: int
+    ) -> None:
+        raw = _load(_CFG_PATH)
+        raw["content_folders"] = list(folders)
+        raw["content_max_file_mb"] = int(max_file_mb)
+        raw["content_flush_seconds"] = int(flush_seconds)
         _save(_CFG_PATH, raw)
 
 

@@ -17,6 +17,7 @@ from csearch.models.entities import (
     AppConfig,
     Bookmark,
     BridgeEvent,
+    ContentStatus,
     EngineStatus,
     QuerySpec,
     ResultItem,
@@ -72,6 +73,7 @@ class SearchEngine(Protocol):
         size_range: str,
         regex: bool = False,
         exclude: tuple[str, ...] = (),
+        scope: str = "name",
     ) -> QuerySpec: ...
 
     def search(
@@ -82,6 +84,46 @@ class SearchEngine(Protocol):
         offset: int = 0,
         count: int = 200,
     ) -> SearchOutcome: ...
+
+
+@runtime_checkable
+class ContentEngine(Protocol):
+    """文本文档内容索引（倒排）—— 与文件名索引共享 FRN 作为文档唯一 ID。
+
+    文档的路径 / 大小 / 修改时间**不**存在内容索引里：搜索命中后拿 FRN 回
+    ``SearchEngine`` 的文件名索引取（见 ``search`` 返回的 :class:`SearchOutcome`）。
+    """
+
+    version: str
+
+    def check_status(self) -> ContentStatus: ...
+
+    def configure(
+        self,
+        folders: tuple[str, ...],
+        *,
+        max_file_mb: int,
+        flush_seconds: int,
+    ) -> None:
+        """设定内容文件夹与索引选项（幂等；变了就后台重新对齐并增量更新）。"""
+        ...
+
+    def search(
+        self,
+        spec: QuerySpec,
+        sort_col: str,
+        desc: bool,
+        offset: int = 0,
+        count: int = 200,
+    ) -> SearchOutcome: ...
+
+    def rebuild(self) -> None:
+        """丢弃现有内容索引并在后台重建（设置里的「重建内容索引」）。"""
+        ...
+
+    def stop(self) -> None:
+        """停止后台线程并落盘（退出时调用）。"""
+        ...
 
 
 @runtime_checkable
@@ -120,6 +162,10 @@ class ConfigStore(Protocol):
     def save_realtime_search(self, enabled: bool) -> None: ...
 
     def save_exclude_folders(self, folders: list[str]) -> None: ...
+
+    def save_content(
+        self, folders: list[str], max_file_mb: int, flush_seconds: int
+    ) -> None: ...
 
 
 @runtime_checkable

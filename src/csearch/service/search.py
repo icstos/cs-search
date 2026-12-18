@@ -1,7 +1,10 @@
 """搜索服务：编排「条件构建 → 分页检索 → 运行次数回填」的完整流程。
 
-只依赖 ``SearchEngine`` / ``RunHistory`` 两个抽象端口，不感知 MFT / USN / 二进制索引
-的存在。
+只依赖 ``SearchEngine`` / ``ContentEngine`` / ``RunHistory`` 三个抽象端口，不感知
+MFT / USN / 二进制索引 / 倒排的存在。查询按 ``spec.scope`` 分发：
+
+* ``name``    —— 文件名搜索（FRN 文件名索引，原有行为）；
+* ``content`` —— 文本文档内容搜索（内容倒排；命中后再拿 FRN 回文件名索引取元数据）。
 """
 
 from __future__ import annotations
@@ -10,15 +13,22 @@ import asyncio
 
 from csearch.models.constants import PAGE_SIZE
 from csearch.models.entities import EngineStatus, QuerySpec, SearchOutcome
-from csearch.models.ports import RunHistory, SearchEngine
+from csearch.models.errors import EngineUnavailableError
+from csearch.models.ports import ContentEngine, RunHistory, SearchEngine
 
 
 class SearchService:
     """查询编排（同步端口调用统一经线程池执行，不阻塞事件循环）。"""
 
-    def __init__(self, engine: SearchEngine, history: RunHistory) -> None:
+    def __init__(
+        self,
+        engine: SearchEngine,
+        history: RunHistory,
+        content: ContentEngine | None = None,
+    ) -> None:
         self._engine = engine
         self._history = history
+        self._content = content
 
     # ------------------------------------------------------------------ 状态
     @property
@@ -56,9 +66,10 @@ class SearchService:
         size_range: str,
         regex: bool = False,
         exclude: tuple[str, ...] = (),
+        scope: str = "name",
     ) -> QuerySpec:
         return self._engine.build_query(
-            keyword, category, time_range, size_range, regex, exclude
+            keyword, category, time_range, size_range, regex, exclude, scope
         )
 
     # ------------------------------------------------------------------ 分页检索
@@ -78,7 +89,12 @@ class SearchService:
     def _query_page(
         self, spec: QuerySpec, sort_col: str, desc: bool, offset: int, count: int
     ) -> SearchOutcome:
-        outcome = self._engine.search(spec, sort_col, desc, offset, count)
+        if spec.scope == "content":
+            if self._content is None:
+                raise EngineUnavailableError("内容搜索不可用")
+            outcome = self._content.search(spec, sort_col, desc, offset, count)
+        else:
+            outcome = self._engine.search(spec, sort_col, desc, offset, count)
         counts = self._history.get_counts(r.full_path for r in outcome.rows)
         if counts:
             for row in outcome.rows:

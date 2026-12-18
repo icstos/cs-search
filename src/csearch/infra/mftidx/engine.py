@@ -20,6 +20,7 @@ import os
 import threading
 import time
 from array import array
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -44,9 +45,23 @@ from csearch.models.constants import (
     INDEX_FILE_SUFFIX,
     INDEX_REFRESH_TICK_MS,
     default_index_dir,
+    human_size,
 )
 from csearch.models.entities import EngineStatus, QuerySpec, ResultItem, SearchOutcome
 from csearch.models.errors import EngineUnavailableError
+
+#: 变更监听回调：``(卷根, 变化的文件 FRN 集合, 是否需整卷复核)``。
+#: 内容索引引擎用它做「目录监听」——USN 增量应用完一批就通知，消费端自己防抖。
+#: 回调在索引增量线程上执行，必须很快（只入队 + 唤醒），且不能向外抛异常。
+ChangeListener = Callable[[str, frozenset[int], bool], None]
+
+
+@dataclass(frozen=True)
+class VolumeHandle:
+    """一个就绪卷的只读句柄（内容索引引擎用：卷根 + 内存索引）。"""
+
+    root: str
+    index: VolumeIndex
 
 #: 单次增量节拍最多应用的 USN 记录数（超出部分留给下一拍，游标会精确回退）
 USN_BATCH = 8000
@@ -89,22 +104,8 @@ def _interesting(record: UsnRecord) -> bool:
 
 
 def _human_size(size: int) -> str:
-    """字节数 → 人类可读体积（空 / 0 不显示）。
-
-    Args:
-        size: 字节数。
-
-    Returns:
-        形如 ``12.3 MB``；``size <= 0`` 返回空串。
-    """
-    if size <= 0:
-        return ""
-    value = float(size)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{value:.1f} PB"
+    """字节数 → 人类可读体积（空 / 0 不显示）。"""
+    return human_size(size)
 
 
 def _fmt_dt(code: int) -> tuple[datetime | None, str]:
@@ -165,6 +166,8 @@ class IndexManager:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._admin = winvol.is_admin()
+        #: 变更监听器（内容索引引擎订阅；在增量线程上被回调）
+        self._listeners: list[ChangeListener] = []
 
     # ------------------------------------------------------------------ 状态
     def status(self) -> EngineStatus:
@@ -203,6 +206,31 @@ class IndexManager:
 
     def _bump(self) -> None:
         self._generation += 1
+
+    # ------------------------------------------------------------------ 变更监听
+    def subscribe(self, listener: ChangeListener) -> None:
+        """登记变更监听器（内容索引引擎在组合根里订阅）。"""
+        with self._lock:
+            self._listeners.append(listener)
+
+    def _notify(self, root: str, changed: set[int] | frozenset[int], rescan: bool) -> None:
+        """把一批变更推给监听器。
+
+        监听器抛异常绝不能打断索引增量线程（否则 USN 游标会停住，整个索引不再更新）——
+        这里统一收口。
+        """
+        if not changed and not rescan:
+            return
+        with self._lock:
+            listeners = tuple(self._listeners)
+        if not listeners:
+            return
+        payload = changed if isinstance(changed, frozenset) else frozenset(changed)
+        for listener in listeners:
+            try:
+                listener(root, payload, rescan)
+            except Exception:  # noqa: BLE001 —— 监听方自己的问题，不能拖垮增量线程
+                pass
 
     # ------------------------------------------------------------------ 启动
     def start(self) -> None:
@@ -361,6 +389,8 @@ class IndexManager:
         with self._lock:
             self._volumes = [v for v in self._volumes if v.root != runtime.root]
             self._volumes.append(runtime)
+        # 新就绪的卷 → 让内容索引做一次整卷对齐（加载已有索引 / 全量重建都走这里）
+        self._notify(runtime.root, frozenset(), True)
 
     def _index_path(self, root: str, serial: int) -> str:
         letter = root[0].upper()
@@ -487,6 +517,8 @@ class IndexManager:
         index = runtime.index
         assert index is not None
         applied = 0
+        changed: set[int] = set()
+        rescan = False
         deadline = time.monotonic() + USN_CATCHUP_BUDGET
         with open_volume_handle(runtime.root) as handle:
             for _ in range(USN_CATCHUP_BATCHES):
@@ -501,19 +533,32 @@ class IndexManager:
                 if not records:
                     index.next_usn = next_usn
                     break
-                applied += self._apply_records(index, records)
+                batch_applied, batch_changed, batch_rescan = self._apply_records(index, records)
+                applied += batch_applied
+                changed |= batch_changed
+                rescan |= batch_rescan
                 index.next_usn = next_usn
                 if len(records) < USN_BATCH:
                     break
+        self._notify(runtime.root, changed, rescan)
         return applied > 0
 
-    def _apply_records(self, index: VolumeIndex, records: list[UsnRecord]) -> int:
+    def _apply_records(
+        self, index: VolumeIndex, records: list[UsnRecord]
+    ) -> tuple[int, set[int], bool]:
         """把 USN 记录翻译成索引操作（增 / 删 / 改名 / 刷新大小时间）。
 
         改名在日志里是两条记录（旧名 + 新名），它们都会到达，所以索引侧只要
         「旧名删掉、新名插入」就自然完成改名；同一批里同名同父的创建会互相覆盖。
+
+        Returns:
+            ``(应用条数, 变化的文件 FRN 集合, 是否需整卷复核)``。目录事件不改
+            FRN 语义但会改变「子树里有哪些文件」（如文件夹整体移入内容文件夹），
+            故只置 ``rescan`` 标志，由内容索引做一次整卷对齐。
         """
         applied = 0
+        changed: set[int] = set()
+        rescan = False
         # 同一 frn 的创建/改名记录里，8.3 短名与长名会各来一条：取更长的那个
         best_name: dict[int, UsnRecord] = {}
         for record in records:
@@ -530,6 +575,10 @@ class IndexManager:
             if record.reason & (0x00000200 | 0x00001000):  # DELETE / RENAME_OLD
                 if index.remove(record.parent, record.name):
                     applied += 1
+                    if record.is_dir:
+                        rescan = True
+                    else:
+                        changed.add(record.frn)
             elif record.frn in best_name:
                 if best_name[record.frn] is not record:
                     continue
@@ -543,13 +592,21 @@ class IndexManager:
                     mtime_code=mtime_code,
                 )
                 applied += 1
+                if record.is_dir:
+                    rescan = True
+                else:
+                    changed.add(record.frn)
             else:
                 size, mtime_code = self._stat(index, record.parent, record.name)
                 if index.touch(
                     record.parent, record.name, size=size, mtime_code=mtime_code
                 ):
                     applied += 1
-        return applied
+                    if record.is_dir:
+                        rescan = True
+                    else:
+                        changed.add(record.frn)
+        return applied, changed, rescan
 
     @staticmethod
     def _stat(index: VolumeIndex, parent: int, name: str) -> tuple[int, int]:
@@ -640,19 +697,24 @@ class IndexManager:
     @staticmethod
     def _to_item(index: VolumeIndex, row: VolumeRow) -> ResultItem:
         """把一条命中翻译成界面用的 :class:`ResultItem`。"""
-        base = row.dir if row.dir.endswith("\\") else row.dir + "\\"
-        moment, date_str = _fmt_dt(row.mtime_code)
-        return ResultItem(
-            name=row.name,
-            path=row.dir,
-            full_path=base + row.name,
-            size=row.size,
-            mtime=moment,
-            is_folder=row.is_dir,
-            ext=row.ext,
-            size_str="" if row.is_dir else _human_size(row.size),
-            date_str=date_str,
-        )
+        return to_result_item(index, row)
+
+
+def to_result_item(index: VolumeIndex, row: VolumeRow) -> ResultItem:
+    """把一条命中翻译成界面用的 :class:`ResultItem`（文件名搜索与内容搜索共用）。"""
+    base = row.dir if row.dir.endswith("\\") else row.dir + "\\"
+    moment, date_str = _fmt_dt(row.mtime_code)
+    return ResultItem(
+        name=row.name,
+        path=row.dir,
+        full_path=base + row.name,
+        size=row.size,
+        mtime=moment,
+        is_folder=row.is_dir,
+        ext=row.ext,
+        size_str="" if row.is_dir else _human_size(row.size),
+        date_str=date_str,
+    )
 
 
 class MftIndexEngine:
@@ -690,6 +752,19 @@ class MftIndexEngine:
     def stop(self) -> None:
         self._manager.stop()
 
+    # ------------------------------------------------------------------ 内容索引支持
+    def content_volumes(self) -> list[VolumeHandle]:
+        """就绪卷的只读句柄（供内容索引引擎拉候选文档 / 回查 FRN 元数据）。"""
+        handles: list[VolumeHandle] = []
+        for runtime in self._manager.volumes:
+            if runtime.index is not None:
+                handles.append(VolumeHandle(runtime.root, runtime.index))
+        return handles
+
+    def subscribe_changes(self, listener: ChangeListener) -> None:
+        """订阅 FRN 索引变更（USN 增量应用后回调，内容索引据此做增量更新）。"""
+        self._manager.subscribe(listener)
+
     # ------------------------------------------------------------------ 查询
     @staticmethod
     def build_query(
@@ -699,6 +774,7 @@ class MftIndexEngine:
         size_range: str,
         regex: bool = False,
         exclude: tuple[str, ...] = (),
+        scope: str = "name",
     ) -> QuerySpec:
         return QuerySpec(
             keyword=keyword.strip(),
@@ -707,6 +783,7 @@ class MftIndexEngine:
             size_range=size_range,
             regex=regex,
             exclude=tuple(exclude),
+            scope=scope,
         )
 
     def search(

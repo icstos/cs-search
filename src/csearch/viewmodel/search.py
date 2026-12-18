@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from csearch.models.constants import (
     CHUNK_RENDER_GAP,
+    CONTENT_SORTABLE,
     DEBOUNCE_MS,
     MAX_LOADED,
     PAGE_SIZE,
@@ -36,8 +37,18 @@ if TYPE_CHECKING:
 
 def _row_key(row: ResultItem) -> tuple:
     """行的「可见身份」：覆盖全部参与渲染的输入（名称/图标由 full_path、is_folder 派生，
-    体积/时间文案由 size、mtime 派生，次数列由 run_count 派生）。"""
-    return (row.full_path, row.mtime, row.size, row.is_folder, row.run_count)
+    体积/时间文案由 size、mtime 派生，次数列由 run_count 派生；内容搜索时还包括
+    摘要与相关度分量）。"""
+    return (
+        row.full_path,
+        row.mtime,
+        row.size,
+        row.is_folder,
+        row.run_count,
+        row.snippet,
+        row.matched,
+        row.tf,
+    )
 
 
 def _selection_paths(
@@ -132,12 +143,13 @@ class SearchViewModel:
         self.state.selected = set()
         self.state.last_query = None
         self.state.applied_gen = self._s.search.generation
+        self.state.applied_cgen = self.state.content.generation
         self._s.wheel_acc = 0.0
         self.state.max_ext = 0.0
 
     # ------------------------------------------------------------------ 搜索主流程
     def current_spec(self) -> QuerySpec:
-        """当前条件对应的 QuerySpec（排除列表也进 spec，参与 ``last_query`` 比较）。
+        """当前条件对应的 QuerySpec（排除列表、搜索范围也进 spec，参与 ``last_query`` 比较）。
 
         排除列表变化后要能靠 ``state.last_query != current_spec()`` 认出「条件变了」
         （回车重查 / 同步重查都靠这个判别），所以它必须跟着穿进来，不能只看关键词。
@@ -149,7 +161,32 @@ class SearchViewModel:
             self.state.size_range,
             self.state.use_regex,
             tuple(self.state.exclude_folders),
+            self.state.scope,
         )
+
+    def content_searchable(self) -> bool:
+        """当前能否执行内容搜索：配了内容文件夹，且内容索引已完成对齐（ready）。"""
+        return bool(self.state.content_folders) and self.state.content.ready
+
+    def set_scope(self, scope: str) -> None:
+        """切换搜索范围：``name``（文件名）/ ``content``（文档内容）。
+
+        排序随范围变：内容模式默认「相关度降序」；切回文件名时相关度列不存在，
+        回退为名称升序。切范围 = 查询条件变了 → 有输入就立即重查。
+        """
+        if scope not in {"name", "content"} or scope == self.state.scope:
+            return
+        self.state.scope = scope
+        if scope == "content":
+            self.state.sort_col, self.state.sort_desc = "rel", True
+        elif self.state.sort_col == "rel":
+            self.state.sort_col, self.state.sort_desc = "name", False
+        self._ctx.columns.adapt()  # 列集变了（内容模式多摘要 / 相关度）：按当前列集重分弹性宽度
+        self.cancel_pending_debounce()
+        if self.state.query.strip():
+            asyncio.create_task(self.run_search())
+        else:
+            self._clear_results()
 
     async def run_search(self, *, keep_selection: bool = False) -> None:
         if not self.state.engine_ok or not self.state.engine_ready:
@@ -160,6 +197,14 @@ class SearchViewModel:
                 return
         spec = self.current_spec()
         if not spec.keyword:
+            self.state.searching = False
+            self.state.results = []
+            self.state.total = 0
+            self.state.last_query = None
+            return
+        if spec.scope == "content" and not self.content_searchable():
+            # 内容未就绪（正在对齐 / 还没配内容文件夹）：不查，界面展示对应引导卡片；
+            # 就绪后由会话轮询（watch_index）替用户补上这一次搜索。
             self.state.searching = False
             self.state.results = []
             self.state.total = 0
@@ -205,6 +250,7 @@ class SearchViewModel:
         self.state.last_sort_col, self.state.last_sort_desc = sort_col, sort_desc
         # 查询开始时的代次：查询期间若又有变更落库，下一拍 sync 会再补一次
         self.state.applied_gen = gen
+        self.state.applied_cgen = self.state.content.generation
         self._s.wheel_acc = 0.0
         self.state.max_ext = 0.0  # 新结果集回到顶部
 
@@ -282,7 +328,10 @@ class SearchViewModel:
             if not self._sync_ready():
                 continue
             gen = self._s.search.generation
-            if gen == self.state.applied_gen:
+            cgen = (
+                self.state.content.generation if self.state.scope == "content" else 0
+            )
+            if gen == self.state.applied_gen and cgen == self.state.applied_cgen:
                 continue
             await self._sync_from_index(gen)
 
@@ -311,6 +360,7 @@ class SearchViewModel:
             return
         self._apply_changes(self.state.results, outcome)
         self.state.applied_gen = gen
+        self.state.applied_cgen = self.state.content.generation
 
     def _apply_changes(
         self, old: list[ResultItem], outcome: SearchOutcome
@@ -357,8 +407,15 @@ class SearchViewModel:
     def on_sort(self, column: str) -> None:
         if column == "run_count":
             return  # 运行次数为本地数据，不参与索引排序
+        if column == "snippet":
+            return  # 摘要是展示列，不参与排序
+        if self.state.scope == "content" and column not in CONTENT_SORTABLE:
+            return
         if self.state.sort_col == column:
             self.state.sort_desc = not self.state.sort_desc
+        elif self.state.scope == "content":
+            # 内容模式：首次点列按自然序（相关度列首次点 = 最相关在前）
+            self.state.sort_col, self.state.sort_desc = column, column == "rel"
         else:
             self.state.sort_col, self.state.sort_desc = column, False
         asyncio.create_task(self.run_search())
@@ -382,6 +439,9 @@ class SearchViewModel:
 
     def toggle_regex(self) -> None:
         """切换正则搜索并立即按新模式重查（先取消防抖旧任务，避免刷新竞争/闪烁）。"""
+        if self.state.scope == "content":
+            self._s.toast("内容搜索按词匹配，不支持正则；请切回「文件名」范围")
+            return
         self.state.use_regex = not self.state.use_regex
         self.cancel_pending_debounce()
         if self.state.query.strip():

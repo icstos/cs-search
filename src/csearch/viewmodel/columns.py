@@ -13,7 +13,12 @@ import asyncio
 import time
 from typing import TYPE_CHECKING
 
-from csearch.models.constants import DEFAULT_COL_WIDTHS, MAX_COL_WIDTH, MIN_COL_WIDTHS
+from csearch.models.constants import (
+    DEFAULT_COL_WIDTHS,
+    MAX_COL_WIDTH,
+    MIN_COL_WIDTHS,
+    columns_for,
+)
 
 if TYPE_CHECKING:
     from csearch.viewmodel.context import AppContext
@@ -98,31 +103,38 @@ class ColumnsViewModel:
 
     # ------------------------------------------------------------------ 自适应
     def adapt(self) -> None:
-        """窗口缩放时按比例适配弹性列（名称/路径），固定列（大小/时间/次数）不变。"""
+        """窗口缩放时按比例适配弹性列（名称 / 路径 / 摘要），固定列不变。
+
+        弹性列由当前搜索范围的列集推出：文件名模式是「名称 + 路径」，内容模式加上
+        「摘要」（宽屏下最值得吃宽度的就是它）；其余列（大小 / 时间 / 次数 / 相关度）
+        按各自拖好的宽度固定不变。
+        """
         try:
             total = self._s.window.logical_width()
             widths = self.state.col_widths
-            fixed = (
-                widths.get("size", DEFAULT_COL_WIDTHS["size"])
-                + widths.get("mtime", DEFAULT_COL_WIDTHS["mtime"])
-                + widths.get("run_count", DEFAULT_COL_WIDTHS["run_count"])
-                + 40
+            columns = columns_for(self.state.scope)
+            keys = {col for col, _, _ in columns}
+            flexible_cols = [c for c in ("name", "path", "snippet") if c in keys]
+            fixed = 40 + sum(
+                widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
+                for col in keys
+                if col not in flexible_cols
             )
             flexible = max(240.0, total - fixed)
-            base = (
-                widths.get("name", DEFAULT_COL_WIDTHS["name"])
-                + widths.get("path", DEFAULT_COL_WIDTHS["path"])
+            base = sum(
+                widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
+                for col in flexible_cols
             )
+            if base <= 0:
+                return
             ratio = flexible / base
-            name = max(
-                MIN_COL_WIDTHS["name"],
-                int(widths.get("name", DEFAULT_COL_WIDTHS["name"]) * ratio),
-            )
-            path = max(
-                MIN_COL_WIDTHS["path"],
-                int(widths.get("path", DEFAULT_COL_WIDTHS["path"]) * ratio),
-            )
-            if (name, path) != (widths.get("name"), widths.get("path")):
-                self.state.col_widths = {**widths, "name": name, "path": path}
+            changed: dict[str, int] = {}
+            for col in flexible_cols:
+                current = widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
+                width = max(MIN_COL_WIDTHS.get(col, 60), int(current * ratio))
+                if width != current:
+                    changed[col] = width
+            if changed:
+                self.state.col_widths = {**widths, **changed}
         except Exception:  # noqa: BLE001
             pass

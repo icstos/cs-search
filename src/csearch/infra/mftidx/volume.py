@@ -90,6 +90,23 @@ class VolumeRow:
     ext: str
 
 
+@dataclass(frozen=True)
+class EntryRef:
+    """按槽位 / FRN 取出的完整条目（路径由 FRN 父子链实时拼出，不存盘）。
+
+    内容索引（倒排）只存 FRN；搜索命中后靠它回文件名索引取展示用的路径 / 大小 / 时间。
+    """
+
+    frn: int
+    parent: int
+    name: str
+    dir: str
+    full_path: str
+    size: int
+    mtime_code: int
+    is_dir: bool
+
+
 def parse_tokens(keyword: str) -> list[Token]:
     """把搜索框文本拆成查询片段。
 
@@ -240,6 +257,15 @@ class VolumeIndex:
         #: 排除集合按它缓存，若跟着 _version 走，系统一忙每次查询都要重算 45ms 的
         #: 子树展开，搜索耗时就会从 1ms 跳到 50ms。
         self._dirs_version = 0
+        # ---- 内容搜索支持（以下均为懒构建 / 缓存的衍生结构，不属于落盘格式）
+        #: FRN 升序数组 + 对应的槽位数组：把内容索引的文档 ID（FRN）映射回槽位。
+        #: 首次被内容搜索用到时才构建（1.2M 条约 0.6s），之后由 USN 增量就地维护。
+        self._frn_sorted: array | None = None
+        self._frn_slots: array | None = None
+        #: 内容文件夹 → 子树目录 FRN 集合（与排除列表同样的「配置 + 目录树版本」缓存）
+        self._subtree_cfg: tuple[str, ...] = ()
+        self._subtree_version = -1
+        self._subtree_cache: set[int] = set()
 
     # ================================================================== 只读属性
     @property
@@ -249,9 +275,13 @@ class VolumeIndex:
 
     @property
     def needs_compaction(self) -> bool:
-        """是否需要重建（残留槽位过多会拖慢内存与扫描）。"""
-        extra = len(self._frn) - len(self._order)
-        return extra > 4096 and extra > len(self._order) * 0.1
+        """是否需要重建（残留槽位过多会拖慢内存与扫描）。
+
+        用 ``_dead_count`` 而不是「总槽位 - 可见条目」：落盘只清 ``_dead_count``
+        （内容重写为压缩后的新文件），内存中的槽位数组不会搬家 —— 拿总槽位算
+        的话写完仍为 True，增量循环会把索引每拍重写一次。
+        """
+        return self._dead_count > 4096 and self._dead_count > len(self._order) * 0.1
 
     # ================================================================== 构建
     @classmethod
@@ -1087,6 +1117,146 @@ class VolumeIndex:
             self._paths[frn] = path
         return path
 
+    # ================================================================== 内容搜索支持
+    def lookup_slot(self, frn: int) -> int | None:
+        """FRN → 一个存活的槽位；不存在（已删 / 不在本卷）返回 ``None``。
+
+        为什么另建索引（改前先读）：内容索引的文档唯一 ID 就是 FRN，每次内容搜索
+        命中都要「拿 FRN 回文件名索引取路径 / 大小 / 时间」。线性扫 120 万条 FRN
+        每条要几十毫秒；``FRN → 槽位`` 排序数组只要 4+4 字节/条（C: 约 9.6MB），
+        二分查找 ~0.5µs。它是**懒构建**的（只在真的搜过内容之后才有），且构建之后
+        的 USN 增量（``add``）会就地插入，不需要重建。
+        """
+        with self._lock:
+            self._ensure_frn_index()
+            sorted_frn = self._frn_sorted
+            slots = self._frn_slots
+            assert sorted_frn is not None and slots is not None
+            pos = bisect.bisect_left(sorted_frn, frn)
+            total = len(sorted_frn)
+            while pos < total and sorted_frn[pos] == frn:
+                slot = slots[pos]
+                if not self._dead[slot]:
+                    return slot
+                pos += 1
+            return None
+
+    def _ensure_frn_index(self) -> None:
+        """懒构建 FRN 排序查找索引（调用方必须已持锁）。"""
+        if self._frn_sorted is not None:
+            return
+        order = sorted(range(len(self._frn)), key=self._frn.__getitem__)
+        self._frn_sorted = array("I", (self._frn[i] for i in order))
+        self._frn_slots = array("I", order)
+
+    def entry(self, slot: int) -> EntryRef | None:
+        """取槽位对应的完整条目（已删除 / 越界返回 ``None``）。"""
+        with self._lock:
+            if slot < 0 or slot >= len(self._frn) or self._dead[slot]:
+                return None
+            start = self._name_off[slot]
+            name = self._name[start : start + self._name_len[slot]].decode(
+                "utf-8", "replace"
+            )
+            directory = self._dir_path(self._parent[slot])
+            base = directory if directory.endswith("\\") else directory + "\\"
+            return EntryRef(
+                frn=self._frn[slot],
+                parent=self._parent[slot],
+                name=name,
+                dir=directory,
+                full_path=base + name,
+                size=self._size_of(slot),
+                mtime_code=self._mtime[slot],
+                is_dir=bool(self._flags[slot] & FLAG_DIR),
+            )
+
+    def subtree_dirs(self, folders: tuple[str, ...]) -> set[int]:
+        """内容文件夹 → 本卷内「这些目录及其全部后代目录」的 FRN 集合。
+
+        与排除列表的 ``_ensure_excludes`` 同一套思路：子树展开只做一次（结果按
+        「配置 + 目录树版本」缓存，文件写盘不使缓存失效），之后判定「某个 FRN 在
+        不在内容文件夹里」就只剩一次 set 成员判定。
+        """
+        with self._lock:
+            if folders == self._subtree_cfg and self._subtree_version == self._dirs_version:
+                return self._subtree_cache
+            roots = {
+                frn for f in folders if (frn := self._resolve_dir_frn(f)) is not None
+            }
+            self._subtree_cache = self._expand_subtree(roots) if roots else set()
+            self._subtree_cfg = folders
+            self._subtree_version = self._dirs_version
+            return self._subtree_cache
+
+    def list_text_files(
+        self, folders: tuple[str, ...], exts: frozenset[bytes]
+    ) -> list[EntryRef]:
+        """文档筛选层：内容文件夹子树里「扩展名在 ``exts`` 里」的文件。
+
+        硬链接：同一个 FRN 可能有多条槽位（多个路径）；内容文档以 FRN 为唯一 ID，
+        所以每个 FRN 只取第一条 —— 同一份内容不会被重复索引。
+
+        Args:
+            folders: 内容文件夹（规范化绝对路径，别的卷的路径会被忽略）。
+            exts: 小写扩展名（含点）的字节集合（热路径免解码）。
+
+        Returns:
+            按名称序排列的 :class:`EntryRef` 列表（含实时拼出的完整路径）。
+        """
+        with self._lock:
+            subtree = self.subtree_dirs(folders)
+            if not subtree:
+                return []
+            out: list[EntryRef] = []
+            seen: set[int] = set()
+            flags = self._flags
+            parent = self._parent
+            frn_arr = self._frn
+            name = self._name
+            off = self._name_off
+            length = self._name_len
+            for slot in self._order:
+                if flags[slot] & FLAG_DIR or parent[slot] not in subtree:
+                    continue
+                start = off[slot]
+                raw = name[start : start + length[slot]]
+                dot = raw.rfind(b".")
+                if dot <= 0 or bytes(raw[dot:]).lower() not in exts:
+                    continue
+                frn = frn_arr[slot]
+                if frn in seen:
+                    continue
+                seen.add(frn)
+                text = raw.decode("utf-8", "replace")
+                directory = self._dir_path(parent[slot])
+                base = directory if directory.endswith("\\") else directory + "\\"
+                out.append(
+                    EntryRef(
+                        frn=frn,
+                        parent=parent[slot],
+                        name=text,
+                        dir=directory,
+                        full_path=base + text,
+                        size=self._size_of(slot),
+                        mtime_code=self._mtime[slot],
+                        is_dir=False,
+                    )
+                )
+            return out
+
+    def filter_slots(self, slots: array, spec: QuerySpec, now_seconds: float) -> array:
+        """把外部给定的槽位集合套上查询条件里的结构化过滤（分类 / 时间 / 大小 / 排除）。
+
+        内容搜索的命中是「FRN 集合」，与文件名搜索共用同一套谓词 —— 「文档 +
+        本周 + 大于 1MB + 排除文件夹」这些筛选在两种范围下行为完全一致。
+        """
+        with self._lock:
+            hits = self._apply_filters(slots, spec, now_seconds)
+            if spec.exclude:
+                hits = self._apply_excludes(hits, spec.exclude)
+            return hits
+
     # ================================================================== 增量
     def add(
         self,
@@ -1132,6 +1302,13 @@ class VolumeIndex:
             group = self._multi_frn.get(frn)
             if group is not None:
                 group.append(slot)
+            if self._frn_sorted is not None:
+                # FRN 查找索引已建：就地插入（同一 FRN 的多条硬链接槽位自然相邻）
+                stored_frn = self._frn[slot]
+                at = bisect.bisect_right(self._frn_sorted, stored_frn)
+                self._frn_sorted.insert(at, stored_frn)
+                assert self._frn_slots is not None
+                self._frn_slots.insert(at, slot)
             if is_dir:
                 self._dirs[frn] = (parent, name)
                 self._paths.clear()

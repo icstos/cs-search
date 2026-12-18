@@ -6,6 +6,7 @@
 
 from csearch.service.bookmarks import BookmarkService
 from csearch.service.config import ConfigService
+from csearch.service.content import ContentService
 from csearch.service.files import FileService
 from csearch.service.history import HistoryService
 from csearch.service.search import SearchService
@@ -14,6 +15,7 @@ from csearch.service.session import SessionService
 __all__ = [
     "BookmarkService",
     "ConfigService",
+    "ContentService",
     "FileService",
     "HistoryService",
     "SearchService",

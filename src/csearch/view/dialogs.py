@@ -23,6 +23,7 @@ import asyncio
 
 import ui
 
+from csearch.models.constants import human_size
 from csearch.models.enums import DialogKind
 from csearch.view.theme import (
     ACCENT,
@@ -43,7 +44,8 @@ from csearch.viewmodel.context import AppContext
 
 _FORM_WIDTH = 400
 _SETTINGS_WIDTH = 600
-_SETTINGS_HEIGHT = 300
+#: 设置对话框高度：内容搜索页要放下「文件夹列表 + 选项 + 统计」，比原来的 300 高一截
+_SETTINGS_HEIGHT = 430
 _SETTINGS_NAV_WIDTH = 140
 
 #: 设置对话框左侧大项：(键, 显示名, 图标)。键存进 ``state.settings_tab``。
@@ -51,6 +53,7 @@ _SETTINGS_TABS: tuple[tuple[str, str, str], ...] = (
     ("general", "常规", ui.Icons.TUNE),
     ("appearance", "外观", ui.Icons.PALETTE_OUTLINED),
     ("search", "搜索", ui.Icons.MANAGE_SEARCH),
+    ("content", "内容搜索", ui.Icons.DESCRIPTION_OUTLINED),
 )
 
 #: 主题三态：(值, 显示名)。值必须与 ``AppConfig.theme`` 的取值一致。
@@ -183,6 +186,8 @@ def _settings_pane(ctx: AppContext) -> ui.Control:
             return _appearance_pane(ctx)
         case "search":
             return _search_pane(ctx)
+        case "content":
+            return _content_pane(ctx)
         case _:
             return _general_pane(ctx)
 
@@ -307,8 +312,13 @@ def _appearance_pane(ctx: AppContext) -> ui.Control:
     )
 
 
-def _exclude_row(ctx: AppContext, folder: str) -> ui.Control:
-    """排除列表的一行：图标 + 路径（超长省略，悬停看全文）+ 移除按钮。"""
+def _folder_row(
+    folder: str, remove_tooltip: str, on_remove
+) -> ui.Control:
+    """文件夹列表的一行：图标 + 路径（超长省略，悬停看全文）+ 移除按钮。
+
+    排除列表与内容文件夹列表共用：两者都是「一串路径 + 逐项移除」的同一视觉语言。
+    """
     return ui.Container(
         padding=sym_padding(SP["2"], SP["1"]),
         border_radius=radius_all(RAD["sm"]),
@@ -330,11 +340,20 @@ def _exclude_row(ctx: AppContext, folder: str) -> ui.Control:
                     icon=ui.Icons.CLOSE,
                     icon_size=ICON["sm"],
                     icon_color=TEXT_SUB,
-                    tooltip="移出排除列表",
-                    on_click=lambda e, f=folder: ctx.settings.remove_exclude(f),
+                    tooltip=remove_tooltip,
+                    on_click=lambda e: on_remove(),
                 ),
             ],
         ),
+    )
+
+
+def _exclude_row(ctx: AppContext, folder: str) -> ui.Control:
+    """排除列表的一行（移出排除列表）。"""
+    return _folder_row(
+        folder,
+        "移出排除列表",
+        lambda f=folder: ctx.settings.remove_exclude(f),
     )
 
 
@@ -371,6 +390,163 @@ def _search_pane(ctx: AppContext) -> ui.Control:
                         on_click=lambda e: asyncio.create_task(
                             ctx.settings.pick_exclude_folder()
                         ),
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+# --------------------------------------------------------------------- 内容搜索页
+def _content_row(ctx: AppContext, folder: str) -> ui.Control:
+    """内容搜索文件夹的一行（移出内容搜索）。"""
+    return _folder_row(
+        folder,
+        "移出内容搜索",
+        lambda f=folder: ctx.settings.remove_content_folder(f),
+    )
+
+
+def _content_stats(ctx: AppContext) -> str:
+    """内容索引的一行状态文案（设置页底部的统计）。"""
+    state = ctx.state
+    content = state.content
+    if not state.content_folders:
+        return "尚未设置内容搜索文件夹"
+    if content.error:
+        return f"索引异常：{content.error}"
+    if content.building:
+        text = content.message or "正在对齐内容索引…"
+        if 0.0 <= content.progress <= 1.0:
+            text += f"（{content.progress * 100:.0f}%）"
+        return text
+    if not content.ready:
+        return content.message or "等待文件名索引就绪…"
+    size = human_size(content.size_bytes) or "0 B"
+    text = f"已索引 {content.docs:,} 文档 · {content.terms:,} 词条 · {size}"
+    if content.elapsed_ms > 0:
+        text += f" · 对齐 {content.elapsed_ms:.0f} ms"
+    return text
+
+
+def _content_option_row(
+    label: str, field: ui.TextField, unit: str, hint: str
+) -> ui.Control:
+    """内容索引数值选项的一行：标签 + 输入框 + 单位 + 说明。"""
+    return ui.Row(
+        spacing=SP["2"],
+        vertical_alignment=ui.CrossAxisAlignment.CENTER,
+        controls=[
+            ui.Text(
+                label,
+                size=FS["body"],
+                weight=FW["medium"],
+                color=TEXT,
+                width=92,
+            ),
+            field,
+            ui.Text(unit, size=FS["small"], color=TEXT_SUB),
+            ui.Text(hint, size=FS["small"], color=TEXT_SUB, expand=True, no_wrap=True,
+                    overflow=ui.TextOverflow.ELLIPSIS),
+        ],
+    )
+
+
+def _content_pane(ctx: AppContext) -> ui.Control:
+    """内容搜索：内容文件夹列表（添加 / 移除）+ 索引选项 + 统计 + 重建。
+
+    改动即生效（与排除列表同一套交互）：添加 / 移除后后端自动对齐索引。
+    两个数值选项需要点「应用」：手写输入框边敲边触发索引对齐会很浪费。
+    """
+    state = ctx.state
+    folders = state.content_folders
+    if folders:
+        listing: ui.Control = ui.Column(
+            spacing=SP["1"],
+            expand=True,
+            scroll=ui.ScrollMode.AUTO,
+            controls=[_content_row(ctx, folder) for folder in folders],
+        )
+    else:
+        listing = ui.Container(
+            expand=True,
+            alignment=ui.Alignment(-1, 0),
+            content=_hint("尚未设置内容搜索文件夹，点下方「添加文件夹」选择目录。"),
+        )
+
+    def _apply(e=None) -> None:
+        ctx.settings.apply_content_options()
+
+    max_mb_field = outline_field(
+        value=state.content_max_mb_text,
+        width=56,
+        keyboard_type=ui.KeyboardType.NUMBER,
+        on_change=lambda e: setattr(state, "content_max_mb_text", e.control.value),
+        on_submit=_apply,
+    )
+    flush_field = outline_field(
+        value=state.content_flush_text,
+        width=56,
+        keyboard_type=ui.KeyboardType.NUMBER,
+        on_change=lambda e: setattr(state, "content_flush_text", e.control.value),
+        on_submit=_apply,
+    )
+    return ui.Column(
+        expand=True,
+        spacing=SP["3"],
+        controls=[
+            _pane_title("内容搜索"),
+            _hint("索引下列文件夹中的文本文档内容（txt / md / 代码 / 配置 / 日志等纯文本），支持按词搜索文档内容。"),
+            ui.Container(expand=True, content=listing),
+            ui.Row(
+                spacing=SP["2"],
+                controls=[
+                    ui.Button(
+                        "添加文件夹",
+                        icon=ui.Icons.CREATE_NEW_FOLDER_OUTLINED,
+                        plain=True,
+                        on_click=lambda e: asyncio.create_task(
+                            ctx.settings.pick_content_folder()
+                        ),
+                    ),
+                ],
+            ),
+            ui.Container(height=1, bgcolor=BORDER),
+            _content_option_row("单文件上限", max_mb_field, "MB", "超过则跳过；超大文档按行截断"),
+            _content_option_row("自动保存间隔", flush_field, "秒", "0 = 退出时统一写入"),
+            ui.Row(
+                spacing=SP["2"],
+                controls=[
+                    ui.FilledButton("应用", icon=ui.Icons.CHECK, on_click=_apply),
+                    ui.Text(
+                        "文件夹增删即时生效；改数值选项后点「应用」",
+                        size=FS["small"],
+                        color=TEXT_SUB,
+                        expand=True,
+                        no_wrap=True,
+                        overflow=ui.TextOverflow.ELLIPSIS,
+                    ),
+                ],
+            ),
+            ui.Container(height=1, bgcolor=BORDER),
+            ui.Row(
+                spacing=SP["2"],
+                vertical_alignment=ui.CrossAxisAlignment.CENTER,
+                controls=[
+                    ui.Text(
+                        _content_stats(ctx),
+                        size=FS["small"],
+                        color=TEXT_SUB,
+                        expand=True,
+                        no_wrap=True,
+                        overflow=ui.TextOverflow.ELLIPSIS,
+                    ),
+                    ui.Button(
+                        "重建索引",
+                        icon=ui.Icons.REFRESH,
+                        plain=True,
+                        tooltip="丢弃现有内容索引并为当前文件夹重新建立",
+                        on_click=lambda e: ctx.settings.rebuild_content_index(),
                     ),
                 ],
             ),

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import ui
 
-from csearch.models.constants import MAX_LOADED
+from csearch.models.constants import MAX_LOADED, human_size
 from csearch.view.theme import FS, FW, ICON, SP, danger, sym_padding, warning
 from csearch.viewmodel.context import AppContext
 from csearch.viewmodel.state import AppState
@@ -49,7 +49,17 @@ def _right_text(state: AppState) -> str:
     if state.searching:
         return "搜索中…"
     if state.query.strip():
-        return f"耗时 {state.elapsed_ms:.0f} ms"
+        suffix = " · 内容" if state.scope == "content" else ""
+        return f"耗时 {state.elapsed_ms:.0f} ms{suffix}"
+    if state.scope == "content" and state.content_folders:
+        content = state.content
+        if content.building and 0.0 <= content.progress <= 1.0:
+            return f"内容索引对齐中 {content.progress * 100:.0f}%"
+        if content.ready:
+            return (
+                f"内容索引 · {content.docs:,} 文档 · "
+                f"{human_size(content.size_bytes) or '0 B'}"
+            )
     if state.engine_count:
         suffix = " · 只读" if state.engine_readonly else ""
         return f"NTFS 索引 · {state.engine_count:,} 项{suffix}"
@@ -62,6 +72,12 @@ def _tone(state: AppState) -> str:
         return "danger"
     if not state.engine_ready or state.searching or state.engine_readonly:
         return "warning"
+    if (
+        state.scope == "content"
+        and state.content_folders
+        and not state.content.ready
+    ):
+        return "warning"  # 内容索引还在对齐 / 出错
     if state.query.strip() or state.engine_count:
         return "success"
     return "neutral"
@@ -135,4 +151,15 @@ def StatusBar(ctx: AppContext):
             actions=actions,
         )
 
-    return ui.use_memo(_build, [left, right, tone, mode, state.engine_readonly])
+    return ui.use_memo(
+        _build,
+        [
+            left,
+            right,
+            tone,
+            mode,
+            state.engine_readonly,
+            state.scope,
+            state.content_folders,
+        ],
+    )

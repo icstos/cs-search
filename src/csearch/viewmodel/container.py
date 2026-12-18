@@ -19,6 +19,7 @@ from csearch.models.ports import (
 )
 from csearch.service.bookmarks import BookmarkService
 from csearch.service.config import ConfigService
+from csearch.service.content import ContentService
 from csearch.service.files import FileService
 from csearch.service.history import HistoryService
 from csearch.service.search import SearchService
@@ -36,6 +37,8 @@ class Services:
     bookmarks: BookmarkService
     config: ConfigService
     session: SessionService
+    #: 内容索引（状态轮询 / 内容文件夹配置 / 重建）
+    content: ContentService | None
 
     # ---- 基础设施端口 ----
     bus: EventBus

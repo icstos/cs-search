@@ -5,6 +5,7 @@ service 层。本层不含任何业务逻辑，也不依赖 service / viewmodel 
 """
 
 from csearch.infra.background_factory import DefaultBackgroundFactory
+from csearch.infra.content import ContentIndexEngine
 from csearch.infra.event_bus import AsyncioEventBus
 from csearch.infra.file_ops import SystemFileOps
 from csearch.infra.json_store import JsonBookmarkStore, JsonConfigStore
@@ -20,6 +21,7 @@ from csearch.infra.win32 import Win32Screen
 
 __all__ = [
     "AsyncioEventBus",
+    "ContentIndexEngine",
     "DefaultBackgroundFactory",
     "JsonBookmarkStore",
     "JsonConfigStore",

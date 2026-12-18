@@ -46,6 +46,19 @@ class SessionViewModel:
         # 设置项从配置回填：实时搜索开关与排除列表（排除列表进 QuerySpec → 内核过滤）
         self.state.realtime_search = config.realtime_search
         self.state.exclude_folders = list(config.exclude_folders)
+        # 内容搜索：文件夹 / 选项回填，并同步给内容引擎（引擎已按配置初始化，幂等）
+        self.state.content_folders = list(config.content_folders)
+        self.state.content_max_file_mb = config.content_max_file_mb
+        self.state.content_flush_seconds = config.content_flush_seconds
+        self.state.content_max_mb_text = str(config.content_max_file_mb)
+        self.state.content_flush_text = str(config.content_flush_seconds)
+        if self._s.content is not None:
+            self._s.content.configure(
+                tuple(self.state.content_folders),
+                max_file_mb=config.content_max_file_mb,
+                flush_seconds=config.content_flush_seconds,
+            )
+            self.state.content = self._s.content.status_now()
 
         # 只读模式（有索引但拿不到卷句柄）→ **主动以管理员重启一次**。
         #
@@ -108,6 +121,27 @@ class SessionViewModel:
                 self._s.toast("索引已就绪，开始搜索")
                 asyncio.create_task(self._ctx.search.run_search())
             was_ready = status.ready
+            self.refresh_content_status()
+
+    def refresh_content_status(self) -> None:
+        """轮询内容索引状态（纯内存读）：变了才回写状态；刚就绪且有输入 → 补一次搜索。
+
+        为什么就绪后要补搜索：内容对齐（首次建库 / 范围变更 / 重建）期间，内容模式的
+        查询会在 ``content_searchable()`` 处直接返回（界面展示构建卡片）；对齐完了
+        必须替用户把那次搜索补上，否则得手动重新输入。
+        """
+        service = self._s.content
+        if service is None:
+            return
+        previous = self.state.content
+        current = service.status_now()
+        if current == previous:
+            return
+        self.state.content = current
+        if current.ready and not previous.ready and self.state.scope == "content":
+            self._s.toast(f"内容索引已就绪：{current.docs:,} 个文档")
+            if self.state.query.strip():
+                asyncio.create_task(self._ctx.search.run_search())
 
     # ------------------------------------------------------------------ 事件桥
     async def bridge_loop(self) -> None:

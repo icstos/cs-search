@@ -1,4 +1,5 @@
-"""设置视图模型：设置对话框（常规 / 外观 / 搜索）、全局热键、实时搜索开关、排除列表。
+"""设置视图模型：设置对话框（常规 / 外观 / 搜索 / 内容搜索）、全局热键、实时搜索开关、
+排除列表、内容搜索文件夹与索引选项。
 
 设置分大项（左列）与子项（右列）：大项只换 ``state.settings_tab``，右列内容由 view
 按它派生；所有写动作（改热键 / 切开关 / 增删排除目录）都在本层——落盘 + 回写状态 +
@@ -11,6 +12,8 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from csearch.models.constants import (
+    CONTENT_FLUSH_RANGE,
+    CONTENT_MAX_MB_RANGE,
     THEME_MODES,
     is_valid_hotkey,
     is_volume_root,
@@ -32,14 +35,21 @@ class SettingsViewModel:
 
     # ------------------------------------------------------------------ 打开 / 大项切换
     def open(self) -> None:
-        """打开设置对话框：热键输入框回填当前生效值。"""
+        """打开设置对话框：输入框回填当前生效值（丢弃上次未应用的手写内容）。"""
         self.state.hotkey_text = self._s.config.load().hotkey
+        self.state.content_max_mb_text = str(self.state.content_max_file_mb)
+        self.state.content_flush_text = str(self.state.content_flush_seconds)
         self.state.dialog = DialogKind.SETTINGS
 
     def select_tab(self, tab: str) -> None:
         """切左侧大项（只换右列内容，不碰任何配置）。"""
         if tab != self.state.settings_tab:
             self.state.settings_tab = tab
+
+    def open_content(self) -> None:
+        """直接打开设置的「内容搜索」页（内容模式的空态卡片「去设置」用）。"""
+        self.state.settings_tab = "content"
+        self.open()
 
     # ------------------------------------------------------------------ 外观
     def set_theme(self, mode: str) -> None:
@@ -170,4 +180,108 @@ class SettingsViewModel:
         """落盘 + 回写状态；已有输入就按新排除条件重查（首屏立刻见效）。"""
         self.state.exclude_folders = self._s.config.save_exclude_folders(folders)
         if self.state.query.strip():
+            asyncio.create_task(self._ctx.search.run_search())
+
+    # ------------------------------------------------------------------ 内容搜索文件夹
+    async def pick_content_folder(self) -> None:
+        """弹系统目录选择框并把选中的目录加入内容搜索文件夹（取消则什么都不做）。"""
+        picker = self._s.folder_picker
+        if picker is None:
+            self._s.toast("当前环境无法打开文件夹选择框")
+            return
+        try:
+            picked = await picker.pick(title="选择要搜索内容的文件夹")
+        except Exception as exc:  # noqa: BLE001 —— 对话框打不开也只提示，不崩界面
+            self._s.toast(f"无法打开文件夹选择框：{exc}")
+            return
+        if picked:
+            self.add_content_folder(picked)
+
+    def add_content_folder(self, path: str) -> None:
+        """把文件夹加入内容搜索列表：规范化、去重（允许整盘：用户自己选的范围）。"""
+        folder = normalize_folder_path(path)
+        if not folder:
+            return
+        if any(f.casefold() == folder.casefold() for f in self.state.content_folders):
+            self._s.toast("该文件夹已在内容搜索列表中")
+            return
+        self._apply_content(folders=[*self.state.content_folders, folder])
+        self._s.toast(f"已加入内容搜索：{folder}")
+
+    def remove_content_folder(self, folder: str) -> None:
+        """把某个文件夹移出内容搜索列表（它的文档随之从内容索引中剔除）。"""
+        target = folder.casefold()
+        remaining = [f for f in self.state.content_folders if f.casefold() != target]
+        if len(remaining) == len(self.state.content_folders):
+            return
+        self._apply_content(folders=remaining)
+        self._s.toast(f"已移出内容搜索：{folder}")
+
+    def apply_content_options(self) -> None:
+        """应用「单文件上限 / 自动落盘间隔」两个数值选项（校验 → 落盘 → 下发引擎）。"""
+
+        def parse(text: str) -> int | None:
+            try:
+                return int(text.strip())
+            except ValueError:
+                return None
+
+        mb = parse(self.state.content_max_mb_text)
+        seconds = parse(self.state.content_flush_text)
+        if mb is None or seconds is None:
+            self._s.toast("请输入整数：单文件上限（MB）/ 落盘间隔（秒）")
+            return
+        if not CONTENT_MAX_MB_RANGE[0] <= mb <= CONTENT_MAX_MB_RANGE[1]:
+            self._s.toast(
+                f"单文件上限需在 {CONTENT_MAX_MB_RANGE[0]} ~ {CONTENT_MAX_MB_RANGE[1]} MB 之间"
+            )
+            return
+        if not CONTENT_FLUSH_RANGE[0] <= seconds <= CONTENT_FLUSH_RANGE[1]:
+            self._s.toast(
+                f"落盘间隔需在 {CONTENT_FLUSH_RANGE[0]} ~ {CONTENT_FLUSH_RANGE[1]} 秒之间（0 = 退出时写入）"
+            )
+            return
+        if (mb, seconds) == (
+            self.state.content_max_file_mb,
+            self.state.content_flush_seconds,
+        ):
+            self._s.toast("内容索引选项未变化")
+            return
+        self._apply_content(
+            folders=list(self.state.content_folders),
+            max_file_mb=mb,
+            flush_seconds=seconds,
+        )
+        self._s.toast("内容索引选项已更新")
+
+    def rebuild_content_index(self) -> None:
+        """丢弃现有内容索引并在后台重建（大文件夹重建需一点时间，进度看状态栏）。"""
+        service = self._s.content
+        if service is None:
+            return
+        service.rebuild()
+        self._s.toast("正在重建内容索引…")
+
+    def _apply_content(
+        self,
+        *,
+        folders: list[str],
+        max_file_mb: int | None = None,
+        flush_seconds: int | None = None,
+    ) -> None:
+        """落盘 + 回写状态 + 下发内容引擎（引擎侧变了就会后台重新对齐）。"""
+        mb = self.state.content_max_file_mb if max_file_mb is None else max_file_mb
+        seconds = (
+            self.state.content_flush_seconds if flush_seconds is None else flush_seconds
+        )
+        cleaned, mb, seconds = self._s.config.save_content(folders, mb, seconds)
+        self.state.content_folders = cleaned
+        self.state.content_max_file_mb = mb
+        self.state.content_flush_seconds = seconds
+        self.state.content_max_mb_text = str(mb)
+        self.state.content_flush_text = str(seconds)
+        service = self._s.content
+        if service is not None:
+            service.configure(tuple(cleaned), max_file_mb=mb, flush_seconds=seconds)
+        if self.state.scope == "content" and self.state.query.strip():
             asyncio.create_task(self._ctx.search.run_search())

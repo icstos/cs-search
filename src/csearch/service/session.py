@@ -12,6 +12,7 @@ from csearch.models.entities import EngineStatus
 from csearch.models.enums import BridgeEventType
 from csearch.models.ports import BackgroundFactory, EventBus, Tray, Wheel
 from csearch.service.config import ConfigService
+from csearch.service.content import ContentService
 from csearch.service.history import HistoryService
 from csearch.service.search import SearchService
 
@@ -27,12 +28,14 @@ class SessionService:
         config: ConfigService,
         bus: EventBus,
         factory: BackgroundFactory,
+        content: ContentService | None = None,
     ) -> None:
         self._search = search
         self._history = history
         self._config = config
         self._bus = bus
         self._factory = factory
+        self._content = content
         self.tray: Tray | None = None
         self.wheel: Wheel | None = None
 
@@ -103,9 +106,11 @@ class SessionService:
         """退出顺序：滚轮桥 → 托盘（内部先停热键）。
 
         索引变更同步由 viewmodel 层的 ``sync_loop`` 承担，随组件卸载被取消，
-        本层无需收尾。
+        本层无需收尾。内容索引引擎由本层停：它会等后台线程把最后的改动落盘。
         """
         self._search.stop()
+        if self._content is not None:
+            self._content.stop()
         if self.wheel is not None:
             self.wheel.stop()
             self.wheel = None

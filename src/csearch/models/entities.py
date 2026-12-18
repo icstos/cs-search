@@ -6,6 +6,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from csearch.models.constants import (
+    CONTENT_FLUSH_SECONDS,
+    CONTENT_MAX_FILE_MB,
+)
 from csearch.models.enums import WindowEventKind
 
 # 事件桥的负载结构：{"type": 事件名, 其余为负载字段}
@@ -26,6 +30,10 @@ class ResultItem:
     size_str: str
     date_str: str
     run_count: int = 0  # 本地运行历史次数（SQLite）
+    # ---- 以下仅在「内容搜索」时有值（文件名搜索保持默认空值，不影响现有渲染） ----
+    snippet: str = ""    # 命中片段（命中位置前后各一段，无命中为空）
+    matched: int = 0     # 命中的查询词数（相关度第一维）
+    tf: int = 0          # 命中词频合计（相关度第二维）
 
 
 @dataclass(frozen=True)
@@ -46,6 +54,9 @@ class QuerySpec:
     #: 及其全部子项都不进结果。进 spec 而不是存在引擎里，是因为它参与 ``last_query``
     #: 的比较（排除列表变了 → 条件变了 → 要重查），也直接成为内核命中缓存的键。
     exclude: tuple[str, ...] = ()
+    #: 搜索范围：``name`` 文件名（默认，原有行为）/ ``content`` 文本文档内容（倒排索引）。
+    #: 进 spec 是为了让「范围」参与 ``last_query`` 比较：切范围 = 条件变了 → 要重查。
+    scope: str = "name"
 
 
 @dataclass(frozen=True)
@@ -69,6 +80,28 @@ class EngineStatus:
     action: str = ""
     #: 索引条目数（就绪后展示，未就绪为 0）
     count: int = 0
+
+
+@dataclass(frozen=True)
+class ContentStatus:
+    """内容索引状态快照（轮询接口每次整体替换 → 值相等时界面零重算）。
+
+    ``generation`` 与文件名索引的 ``generation`` 同义：内容有增/删/改就 +1，
+    viewmodel 的同步循环只在它变化时重查当前结果页。
+    """
+
+    available: bool = True          # 内容引擎存在
+    ready: bool = False             # 已完成首次对齐，可以搜内容
+    building: bool = False          # 正在全量对齐 / 重建
+    progress: float = -1.0          # 0~1 构建进度；-1 = 未知（不画进度条）
+    docs: int = 0                   # 已索引文档数（含已扫描但无词条的文档）
+    terms: int = 0                  # 词表大小
+    postings: int = 0               # 倒排表项数（文档-词条对）
+    size_bytes: int = 0             # 内容索引文件总体积（落盘后统计）
+    elapsed_ms: float = 0.0         # 最近一次整卷对齐（构建 / 增量对齐）的耗时（毫秒）
+    generation: int = 0             # 内容内容版本号（文档增删改即 +1）
+    message: str = ""               # 状态文案（未就绪 / 构建中时展示）
+    error: str = ""                 # 最近一次错误（非空则状态栏标红）
 
 
 @dataclass
@@ -113,6 +146,12 @@ class AppConfig:
     realtime_search: bool = True
     #: 搜索排除的文件夹（规范化完整路径）。这些目录自身及其全部子项不出现在结果里。
     exclude_folders: list[str] = field(default_factory=list)
+    #: 内容搜索的文件夹（规范化完整路径）：这些目录子树下的文本文档会被内容索引。
+    content_folders: list[str] = field(default_factory=list)
+    #: 内容索引：单文件体积上限（MB），超过则跳过
+    content_max_file_mb: int = CONTENT_MAX_FILE_MB
+    #: 内容索引：增量落盘间隔（秒）；0 = 只在退出时统一落盘
+    content_flush_seconds: int = CONTENT_FLUSH_SECONDS
 
 
 @dataclass(frozen=True)

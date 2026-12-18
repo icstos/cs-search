@@ -99,6 +99,86 @@ def is_volume_root(path: str) -> bool:
     return len(normalized) == 3 and normalized.endswith(":\\")
 
 
+def clean_folders(folders: list[str] | tuple[str, ...]) -> list[str]:
+    """文件夹列表规范化 + 去重（大小写不敏感，保持首次出现的顺序）。
+
+    排除列表与内容文件夹共用：手改配置、目录选择框、粘贴都能把同一个目录写成不同
+    形态（``C:/foo/`` / ``"C:\\foo"``）；不收口成一种形态，列表里就会出现两条一模
+    一样的项，引擎侧的路径比对也会对不上。纯字符串处理，不读盘。
+    """
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for folder in folders:
+        normalized = normalize_folder_path(folder)
+        if not normalized:
+            continue
+        key = normalized.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(normalized)
+    return cleaned
+
+# --------------------------------------------------------------------- 内容搜索（文本文档内容索引）
+# 每个卷一份内容索引：<盘符>_<序列号>.csctx，与文件名索引同目录、同前缀。
+# 文档唯一 ID 直接复用 NTFS FRN（卷内唯一）；内容索引**不存路径 / 名称 / 时间戳原文**，
+# 结果的路径、大小、修改时间一律实时向 FRN 文件名索引查（见 ports.ContentEngine）。
+CONTENT_INDEX_SUFFIX = ".csctx"
+
+#: 会被内容索引的文本文档扩展名（含点、小写）。刻意只收「纯文本」：
+#: docx / xlsx / pdf 是二进制容器，按字节读只会得到乱码，不属于本功能的范围。
+TEXT_EXTS: frozenset[str] = frozenset({
+    # 文档 / 笔记 / 日志
+    ".txt", ".md", ".markdown", ".mdx", ".rst", ".org", ".adoc", ".log", ".nfo",
+    ".tex", ".bib", ".srt", ".ass", ".vtt", ".lrc",
+    # 数据 / 配置
+    ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".yaml", ".yml", ".toml",
+    ".ini", ".cfg", ".conf", ".properties", ".env", ".xml", ".plist", ".reg",
+    # 网页 / 样式 / 脚本 / 源码
+    ".html", ".htm", ".xhtml", ".css", ".scss", ".sass", ".less", ".js", ".jsx",
+    ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte", ".py", ".pyw", ".pyi",
+    ".java", ".kt", ".kts", ".gradle", ".groovy", ".scala", ".c", ".h", ".cc",
+    ".cpp", ".hpp", ".cxx", ".cs", ".go", ".rs", ".rb", ".php", ".swift", ".m",
+    ".mm", ".lua", ".pl", ".r", ".jl", ".dart", ".sql", ".graphql", ".proto",
+    ".sh", ".bash", ".zsh", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".awk",
+})
+#: 文档筛选层在热路径上按字节比扩展名（免去逐条解码）：由 TEXT_EXTS 派生
+TEXT_EXTS_BYTES: frozenset[bytes] = frozenset(e.encode("ascii") for e in TEXT_EXTS)
+
+#: 单文件体积上限（MB）：超过则跳过（不读内容、不入索引），可在设置里改
+CONTENT_MAX_FILE_MB = 10
+#: 「单文件上限 MB」的可配范围
+CONTENT_MAX_MB_RANGE = (1, 2048)
+#: 大文件按行截断：单个文档最多读取开头这么多字节（截到最后一个完整行）
+CONTENT_READ_LIMIT = 512 * 1024
+#: 增量落盘间隔（秒）。0 = 只在退出时统一落盘（避免频繁写盘）
+CONTENT_FLUSH_SECONDS = 60
+#: 「自动落盘间隔秒」的可配范围（0 = 只在退出时统一落盘）
+CONTENT_FLUSH_RANGE = (0, 86_400)
+#: 运行期变更防抖（秒）：一次保存 / 复制会连发几十条 USN，合并成一批再处理
+CONTENT_DEBOUNCE_SECONDS = 0.6
+#: 词条最大长度（超出丢弃：哈希、base64 之类长串对检索没有意义，只会撑大词表）
+CONTENT_MAX_TERM_LEN = 48
+#: 词频饱和上限：4 bit 就能装进倒排表的低位，打分已足够区分相关度
+CONTENT_TF_MAX = 15
+#: 摘要回读：生成命中片段时每篇最多读开头这么多字节（避免为摘要整篇重读大文件）
+SNIPPET_SCAN_BYTES = 128 * 1024
+#: 摘要窗口：命中位置前后各取多少字符
+SNIPPET_RADIUS = 42
+
+
+def human_size(size: int) -> str:
+    """字节数 → 人类可读文本（``size <= 0`` 返回空串，供结果列与状态栏共用）。"""
+    if size <= 0:
+        return ""
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} PB"
+
+
 # 结果落地分片大小 / 批间让出秒数。
 # 每新增一行控件，flet 都要为它及其子树做一次注册（_configure_dataclass），实测约
 # 0.9ms/行；片数越多，「整体重走一遍列表」的次数就越多，总开销随之上升。实测 200 条
@@ -160,6 +240,9 @@ DEFAULT_COL_WIDTHS: dict[str, int] = {
     "size": 90,
     "mtime": 140,
     "run_count": 70,
+    # 内容搜索用（内容模式的默认总宽 ≈ 窗口默认宽 1040）
+    "snippet": 300,
+    "rel": 96,
 }
 MIN_COL_WIDTHS: dict[str, int] = {
     "name": 80,
@@ -167,6 +250,8 @@ MIN_COL_WIDTHS: dict[str, int] = {
     "size": 60,
     "mtime": 80,
     "run_count": 50,
+    "snippet": 100,
+    "rel": 60,
 }
 MAX_COL_WIDTH = 900
 # 列定义：(列键, 标题, 对齐 -1 左 / 0 中 / 1 右)
@@ -177,6 +262,23 @@ COLUMNS: list[tuple[str, str, int]] = [
     ("mtime", "修改时间", 0),
     ("run_count", "次数", 1),
 ]
+# 内容搜索的列：把「次数」换成「摘要」（命中片段）+「相关度」（命中词数 · 词频）。
+# 两套列共用同一个 col_widths 字典（列键互不重名），切换范围不丢各自拖好的宽度。
+CONTENT_COLUMNS: list[tuple[str, str, int]] = [
+    ("name", "名称", -1),
+    ("path", "路径", -1),
+    ("snippet", "摘要", -1),
+    ("size", "大小", 1),
+    ("mtime", "修改时间", 0),
+    ("rel", "相关度", 1),
+]
+#: 内容搜索里可以点表头排序的列（``snippet`` 是展示列，点了不排序）
+CONTENT_SORTABLE: frozenset[str] = frozenset({"name", "path", "size", "mtime", "rel"})
+
+
+def columns_for(scope: str) -> list[tuple[str, str, int]]:
+    """当前搜索范围对应的列定义（``name`` 文件名 / ``content`` 内容）。"""
+    return CONTENT_COLUMNS if scope == "content" else COLUMNS
 
 # --------------------------------------------------------------------- 过滤器选项
 CATEGORIES: list[tuple[str, str]] = [

@@ -10,8 +10,12 @@ from dataclasses import dataclass, field
 
 import ui
 
-from csearch.models.constants import DEFAULT_COL_WIDTHS
-from csearch.models.entities import Bookmark, QuerySpec, ResultItem
+from csearch.models.constants import (
+    CONTENT_FLUSH_SECONDS,
+    CONTENT_MAX_FILE_MB,
+    DEFAULT_COL_WIDTHS,
+)
+from csearch.models.entities import Bookmark, ContentStatus, QuerySpec, ResultItem
 from csearch.models.enums import DialogKind, Focus, MenuKind
 
 
@@ -31,6 +35,8 @@ class AppState:
     time_range: str = "any"
     size_range: str = "any"
     use_regex: bool = False  # 正则开关（正则在检索库里用 Python 正则过滤）
+    #: 搜索范围：``name`` 文件名（默认，原有行为）/ ``content`` 文档内容（倒排）
+    scope: str = "name"
     sort_col: str = "name"
     sort_desc: bool = False
 
@@ -73,11 +79,20 @@ class AppState:
     row_width_snap: dict[str, int] | None = None  # 行重建节流快照（拖拽时低频更新）
 
     # ---- 设置（来自 config.json，启动时由 session 回填） ----
-    settings_tab: str = "general"       # 设置对话框左侧大项：general / appearance / search
+    settings_tab: str = "general"       # 设置对话框左侧大项：general / appearance / search / content
     #: 实时搜索（输入即搜）。关掉后输入不自动搜，等回车 / 刷新（F5）才搜。
     realtime_search: bool = True
     #: 搜索排除的文件夹（规范化完整路径）。丢进 QuerySpec.exclude → 内核查询期过滤。
     exclude_folders: list[str] = field(default_factory=list)
+    #: 内容搜索的文件夹（规范化完整路径）：这些目录子树下的文本文档会被内容索引
+    content_folders: list[str] = field(default_factory=list)
+    content_max_file_mb: int = CONTENT_MAX_FILE_MB
+    content_flush_seconds: int = CONTENT_FLUSH_SECONDS
+    #: 设置面板「内容搜索」里的两个输入框（文本，点应用才解析落盘）
+    content_max_mb_text: str = str(CONTENT_MAX_FILE_MB)
+    content_flush_text: str = str(CONTENT_FLUSH_SECONDS)
+    #: 内容索引状态快照（轮询整体替换；值相等时界面零重算）
+    content: ContentStatus = field(default_factory=ContentStatus)
 
     # ---- 对话框（None = 关闭；删除无需确认，直接移入回收站） ----
     dialog: DialogKind | None = None
@@ -105,6 +120,7 @@ class AppState:
     last_sort_col: str = "name"
     last_sort_desc: bool = False
     applied_gen: int = 0      # 已落地的索引代次（sync_loop 据此判断是否要重查）
+    applied_cgen: int = 0     # 已落地的内容索引代次（内容模式据此判断是否要重查）
     loading_more: bool = False
     balloon_shown: bool = False
     quitting: bool = False

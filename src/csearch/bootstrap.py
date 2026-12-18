@@ -54,6 +54,7 @@ def _build_services(page: ui.Page) -> Any:
     """构造 infra 实现 → 注入 service → 打包成 viewmodel 可见的 Services 容器。"""
     from csearch.infra import (
         AsyncioEventBus,
+        ContentIndexEngine,
         DefaultBackgroundFactory,
         JsonBookmarkStore,
         JsonConfigStore,
@@ -68,6 +69,7 @@ def _build_services(page: ui.Page) -> Any:
     from csearch.service import (
         BookmarkService,
         ConfigService,
+        ContentService,
         FileService,
         HistoryService,
         SearchService,
@@ -87,17 +89,32 @@ def _build_services(page: ui.Page) -> Any:
 
     # 2) 服务（只依赖抽象端口）
     config = ConfigService(config_store)
+    cfg = config.load()
+    # 内容索引引擎：与 FRN 文件名索引同生同长（订阅它的 USN 变更），文档 ID 复用 FRN
+    content_engine = ContentIndexEngine(
+        engine,
+        folders=cfg.content_folders,
+        max_file_mb=cfg.content_max_file_mb,
+        flush_seconds=cfg.content_flush_seconds,
+    )
+    content = ContentService(content_engine)
     history = HistoryService(run_history)
     bookmarks = BookmarkService(bookmark_store)
-    search = SearchService(engine, run_history)
+    search = SearchService(engine, run_history, content_engine)
     files = FileService(file_ops)
     session = SessionService(
-        search=search, history=history, config=config, bus=bus, factory=factory
+        search=search,
+        history=history,
+        config=config,
+        bus=bus,
+        factory=factory,
+        content=content,
     )
 
     # 3) 视图模型可见的容器
     return Services(
         search=search,
+        content=content,
         files=files,
         history=history,
         bookmarks=bookmarks,

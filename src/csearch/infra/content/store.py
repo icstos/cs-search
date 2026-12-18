@@ -1,0 +1,297 @@
+"""持久化层：内容索引 ↔ ``.csctx`` 纯二进制文件（每卷一份，与文件名索引同目录同前缀）。
+
+布局（全部小端；变长整数复用 :mod:`csearch.infra.mftidx.codec` 的 LEB128）::
+
+    [HEADER 128B]
+    [TERMS]  前置编码词表（按词条 UTF-8 字节序排序；32 个词条一块，块内共享前缀）
+    [TIDX]   每个词表块的起始偏移 u32 × (块数 + 1)
+    [POST]   倒排表：逐词条 → varint(项数) + 每项 varint((FRN 增量 << 4) | 词频)
+    [DOCS]   文档表（按 FRN 升序）→ varint(FRN 增量) varint(日期码) varint(体积)
+
+为什么这样最小（改前先读）：
+
+* **词表**是最大的一笔（每个词条至少出现一次）：按字节序排序后前置编码，相邻词条
+  共享前缀（``_`` / ``pre`` / 同根词极多），实测能省三到五成；
+* **倒排表**里 FRN 升序排列 → 增量几乎都是 1~2 字节的 varint；词频（饱和 ≤15）
+  直接塞进同一个 varint 的低 4 位，一个倒排项只要一个 varint；
+* **文档表**只存 FRN + 变更检测基线（日期码、体积），**不存路径 / 名称** —— 那是
+  FRN 文件名索引的职责，搜到之后拿 FRN 回查即可；文档表因此几乎不计体积。
+
+头部（128 字节）::
+
+    0  8s magic  8 H version  10 H flags  12 I header_size
+    16 I doc_count  20 I term_count  24 I posting_count  28 I block_count
+    32 Q serial
+    40 11 × (I offset, I size)   → 结束于 128（只用前 4 组，其余保留为 0）
+
+损坏 / 版本不符 / 卷序列号不匹配 → :func:`load` 返回 ``None``，由引擎走对该卷的
+全量对齐（绝不半读半信）。
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+import sys
+from array import array
+
+from csearch.infra.content.index import FRN_SHIFT, TF_MASK, ContentIndex
+from csearch.infra.mftidx.codec import read_varint, write_varint
+
+MAGIC = b"CSCTX001"
+#: 文件格式版本：与内存结构 / 编码语义绑定，改了编码就 +1（旧文件自动作废重建）
+VERSION = 1
+HEADER_SIZE = 128
+#: 词表每块的词条数：块首独立存储，块内只存「共享前缀长 + 后缀」。越小越好随机访问，
+#: 越大越省空间 —— 与文件名索引取同一个值（32），实测够用。
+TERMS_PER_BLOCK = 32
+
+_SEC_TERMS, _SEC_TIDX, _SEC_POST, _SEC_DOCS = 0, 1, 2, 3
+_SECTIONS = 11
+
+
+def _common_prefix(a: bytes, b: bytes) -> int:
+    """两个字节串的公共前缀长度（8 字节一段做 C 层比较，再逐字节收尾）。"""
+    limit = min(len(a), len(b))
+    lo = 0
+    step = 8
+    while lo + step <= limit and a[lo : lo + step] == b[lo : lo + step]:
+        lo += step
+    hi = min(limit, lo + step)
+    while lo < hi and a[lo] == b[lo]:
+        lo += 1
+    return lo
+
+
+def _array_from(data: bytes, code: str) -> array:
+    """区段字节 → 定宽数组（与 mftidx.binfmt 同一约定：小端）。"""
+    arr = array(code)
+    arr.frombytes(data)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr
+
+
+def _swapped(arr: array) -> bytes:
+    copy = array(arr.typecode, arr)
+    copy.byteswap()
+    return copy.tobytes()
+
+
+# --------------------------------------------------------------------- 写盘
+def save(path: str, index: ContentIndex) -> int:
+    """把内存索引写成 ``.csctx``（临时文件 + ``os.replace`` 原子替换）。
+
+    Args:
+        path: 目标文件路径。
+        index: 单卷内容索引。
+
+    Returns:
+        写入的总字节数。
+
+    Raises:
+        OSError: 目标目录不可写 / 磁盘满。
+    """
+    with index._lock:  # noqa: SLF001 —— 同包持久化层，持锁做快照式编码
+        terms = sorted(index._terms)
+        terms_blob = bytearray()
+        tidx = array("I")
+        post_blob = bytearray()
+        posting_count = 0
+        prev = b""
+        for i, term in enumerate(terms):
+            raw = term.encode("utf-8")
+            if i % TERMS_PER_BLOCK == 0:
+                tidx.append(len(terms_blob))
+                shared = 0
+                prev = b""
+            else:
+                shared = _common_prefix(prev, raw)
+            write_varint(terms_blob, shared)
+            write_varint(terms_blob, len(raw) - shared)
+            terms_blob += raw[shared:]
+            prev = raw
+
+            arr = index._terms[term]  # noqa: SLF001
+            write_varint(post_blob, len(arr))
+            last = 0
+            for packed in arr:
+                frn = packed >> FRN_SHIFT
+                tf = packed & TF_MASK
+                # FRN 增量 << 4 | 词频（≤15）：一个倒排项就一个 varint
+                write_varint(post_blob, ((frn - last) << 4) | (tf & 0x0F))
+                last = frn
+            posting_count += len(arr)
+        tidx.append(len(terms_blob))
+
+        docs_blob = bytearray()
+        last = 0
+        for frn, stamp in sorted(index._docs.items()):  # noqa: SLF001
+            write_varint(docs_blob, frn - last)
+            last = frn
+            write_varint(docs_blob, stamp >> 40)  # 日期码
+            write_varint(docs_blob, stamp & ((1 << 40) - 1))  # 体积
+
+    sections: list[bytes] = [
+        bytes(terms_blob),
+        tidx.tobytes() if sys.byteorder == "little" else _swapped(tidx),
+        bytes(post_blob),
+        bytes(docs_blob),
+    ]
+    offsets: list[tuple[int, int]] = []
+    pos = HEADER_SIZE
+    for sec in sections:
+        offsets.append((pos, len(sec)))
+        pos += len(sec)
+
+    header = bytearray(HEADER_SIZE)
+    struct.pack_into("<8sHHI", header, 0, MAGIC, VERSION, 0, HEADER_SIZE)
+    struct.pack_into(
+        "<IIII",
+        header,
+        16,
+        len(index._docs),  # noqa: SLF001
+        len(terms),
+        posting_count,
+        len(tidx) - 1,
+    )
+    struct.pack_into("<Q", header, 32, index.serial)
+    for i in range(_SECTIONS):
+        if i < len(offsets):
+            off, size = offsets[i]
+        else:
+            off, size = 0, 0
+        struct.pack_into("<II", header, 40 + i * 8, off, size)
+
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(header)
+        for sec in sections:
+            fh.write(sec)
+    os.replace(tmp, path)
+    return pos
+
+
+# --------------------------------------------------------------------- 读盘
+def load(path: str, root: str) -> ContentIndex | None:
+    """读取 ``.csctx`` → :class:`ContentIndex`；缺失 / 版本不符 / 损坏 → ``None``。"""
+    try:
+        with open(path, "rb") as fh:
+            blob = fh.read()
+    except OSError:
+        return None
+    if len(blob) < HEADER_SIZE:
+        return None
+    magic, version, _flags, header_size = struct.unpack_from("<8sHHI", blob, 0)
+    if magic != MAGIC or version != VERSION or header_size != HEADER_SIZE:
+        return None
+    doc_count, term_count, posting_count, block_count = struct.unpack_from(
+        "<IIII", blob, 16
+    )
+    serial = struct.unpack_from("<Q", blob, 32)[0]
+
+    def cut(section: int) -> bytes:
+        off, size = struct.unpack_from("<II", blob, 40 + section * 8)
+        if off < HEADER_SIZE or off + size > len(blob):
+            raise ValueError("区段越界")
+        return blob[off : off + size]
+
+    try:
+        terms_blob = cut(_SEC_TERMS)
+        tidx = _array_from(cut(_SEC_TIDX), "I")
+        post_blob = cut(_SEC_POST)
+        docs_blob = cut(_SEC_DOCS)
+        if len(tidx) != block_count + 1:
+            return None
+        terms = _decode_terms(terms_blob, tidx, term_count)
+        if len(terms) != term_count:
+            return None
+        docs = _decode_docs(docs_blob, doc_count)
+        if len(docs) != doc_count:
+            return None
+        term_postings, decoded_postings = _decode_postings(post_blob, terms)
+        if decoded_postings != posting_count:
+            return None
+    except (IndexError, ValueError, UnicodeDecodeError, struct.error):
+        return None
+    index = ContentIndex(root, serial)
+    index._install(term_postings, docs)  # noqa: SLF001
+    return index
+
+
+def _decode_terms(blob: bytes, tidx: array, total: int) -> list[str]:
+    """前置编码词表 → 词条列表（按原序，即字节序）。"""
+    terms: list[str] = []
+    for blk in range(len(tidx) - 1):
+        pos = tidx[blk]
+        prev = b""
+        for _ in range(TERMS_PER_BLOCK):
+            if len(terms) >= total:
+                return terms
+            shared, pos = read_varint(blob, pos)
+            suffix_len, pos = read_varint(blob, pos)
+            if pos + suffix_len > len(blob):
+                raise ValueError("词表区段被截断")
+            raw = prev[:shared] + blob[pos : pos + suffix_len]
+            pos += suffix_len
+            prev = raw
+            terms.append(raw.decode("utf-8"))
+    return terms
+
+
+def _decode_docs(blob: bytes, total: int) -> dict[int, int]:
+    """文档表 → ``{FRN: stamp}``。"""
+    docs: dict[int, int] = {}
+    pos = 0
+    frn = 0
+    for _ in range(total):
+        delta, pos = read_varint(blob, pos)
+        mtime_code, pos = read_varint(blob, pos)
+        size, pos = read_varint(blob, pos)
+        frn += delta
+        docs[frn] = (mtime_code << 40) | size
+    return docs
+
+
+def _decode_postings(blob: bytes, terms: list[str]) -> tuple[dict[str, array], int]:
+    """倒排表区段 → ``{词条: array('Q')}`` 与解出的总项数。"""
+    out: dict[str, array] = {}
+    pos = 0
+    total = 0
+    size = len(blob)
+    for term in terms:
+        if pos >= size:
+            raise IndexError("倒排表区段被截断")
+        count, pos = _read_varint(blob, pos)
+        arr = array("Q")
+        last = 0
+        for _ in range(count):
+            if pos >= size:
+                raise IndexError("倒排表区段被截断")
+            value, pos = _read_varint(blob, pos)
+            last += value >> 4
+            arr.append((last << FRN_SHIFT) | (value & 0x0F))
+        total += count
+        if arr:
+            out[term] = arr
+    return out, total
+
+
+def _read_varint(blob: bytes, pos: int) -> tuple[int, int]:
+    """LEB128 解码（热路径：200 万倒排项逐项调 ``read_varint`` 太慢，这里内联快路）。"""
+    byte = blob[pos]
+    pos += 1
+    if byte < 0x80:
+        return byte, pos
+    result = byte & 0x7F
+    shift = 7
+    while True:
+        byte = blob[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return result, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint 过长（>63 位），索引文件可能损坏")

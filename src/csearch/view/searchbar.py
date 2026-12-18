@@ -43,19 +43,27 @@ _TOOLTIPS = {"category": "文件分类", "time": "修改时间", "size": "文件
 def _regex_toggle(ctx: AppContext) -> ui.Control:
     """正则开关：开启时用主色容器填充，关闭时是安静的描边胶囊。
 
+    内容搜索按词匹配（倒排索引）不支持正则，此时开关置灰并说明原因。
+
     文字样式必须走 ``ui.text_style``：flet 下发 ``ButtonStyle.text_style`` 是**整体
     替换**而不是合并，只写 size / weight 的样式会把主题里的 ``fontFamily`` 一并
     清掉 —— 胶囊里的「正则」于是退回平台默认字体，和旁边的下拉不是同一套字，
     切换开关时还会在「默认字体 w500」与「随包 Bold」之间跳一下。族名与回退链
     由 cs-ui 按字重给出（开启态的 semibold 正好落到随包 Bold 字面）。
     """
-    on = ctx.state.use_regex
+    content_mode = ctx.state.scope == "content"
+    on = ctx.state.use_regex and not content_mode
     return ui.TextButton(
         content="正则",
+        disabled=content_mode,
         tooltip=(
-            "正则搜索：已开启，点击关闭（按正则匹配文件名）"
-            if on
-            else r"正则搜索：点击开启（如 ^report.*\.xlsx$）"
+            "内容搜索按词匹配，不支持正则"
+            if content_mode
+            else (
+                "正则搜索：已开启，点击关闭（按正则匹配文件名）"
+                if on
+                else r"正则搜索：点击开启（如 ^report.*\.xlsx$）"
+            )
         ),
         style=ui.ButtonStyle(
             color=ACCENT if on else TEXT_SUB,
@@ -68,6 +76,34 @@ def _regex_toggle(ctx: AppContext) -> ui.Control:
             ),
         ),
         on_click=lambda e: ctx.search.toggle_regex(),
+    )
+
+
+def _scope_toggle(ctx: AppContext) -> ui.Control:
+    """搜索范围胶囊：关闭 = 文件名（原有行为），开启 = 文档内容（内容索引）。
+
+    与「正则」同一套胶囊语言（主色淡底 + 主色描边 = 已开启），不另创控件；
+    开启后搜索框占位文案会换成内容模式的语法说明。
+    """
+    on = ctx.state.scope == "content"
+    return ui.TextButton(
+        content="内容",
+        tooltip=(
+            "内容搜索：已开启，点击切回文件名搜索"
+            if on
+            else "内容搜索：点击开启（在设置 → 内容搜索 中选择文件夹）"
+        ),
+        style=ui.ButtonStyle(
+            color=ACCENT if on else TEXT_SUB,
+            bgcolor=ACCENT_BG if on else ui.Colors.TRANSPARENT,
+            padding=sym_padding(SP["2"], SP["1"]),
+            shape=ui.StadiumBorder(),
+            side=ui.BorderSide(1, ACCENT if on else BORDER),
+            text_style=ui.text_style(
+                "small", weight=FW["semibold"] if on else FW["medium"]
+            ),
+        ),
+        on_click=lambda e: ctx.search.set_scope("name" if on else "content"),
     )
 
 
@@ -141,9 +177,13 @@ def _search_field(ctx: AppContext, text: str) -> ui.TextField:
     return ui.TextField(
         value=text,
         hint_text=(
-            r"正则模式：输入正则表达式匹配文件名，如 ^report.*\.xlsx$"
-            if state.use_regex
-            else "搜索文件名或路径 · 空格分隔多个关键词"
+            "搜索文档内容 · 空格分隔 = 同时包含 · OR = 任一包含"
+            if state.scope == "content"
+            else (
+                r"正则模式：输入正则表达式匹配文件名，如 ^report.*\.xlsx$"
+                if state.use_regex
+                else "搜索文件名或路径 · 空格分隔多个关键词"
+            )
         ),
         expand=True,
         dense=True,
@@ -188,7 +228,8 @@ def SearchBar(ctx: AppContext):
         lambda: _search_field(ctx, _field_text()),
         # 依赖刻意不含 state.query / state.results / state.searching：
         # 打字与结果更新都不应让搜索框控件重建或被下发属性。
-        [state.use_regex, state.focus, state.focus_epoch, state.query_set_seq],
+        # state.scope 进依赖：切换范围时要换占位文案（此刻用户已停手，不会吃字）。
+        [state.use_regex, state.scope, state.focus, state.focus_epoch, state.query_set_seq],
     )
 
     def _build() -> ui.Control:
@@ -201,6 +242,7 @@ def SearchBar(ctx: AppContext):
                 vertical_alignment=ui.CrossAxisAlignment.CENTER,
                 controls=[
                     search_field,
+                    _scope_toggle(ctx),
                     _regex_toggle(ctx),
                     _divider(),
                     _dropdown(ctx, "category", state.category, CATEGORIES, 124),
@@ -238,6 +280,7 @@ def SearchBar(ctx: AppContext):
         _build,
         [
             search_field,
+            state.scope,
             state.use_regex,
             state.category,
             state.time_range,

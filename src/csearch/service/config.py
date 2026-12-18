@@ -1,35 +1,37 @@
-"""配置服务：承载配置的业务规则（热键合法性回退、排除列表规范化、实时搜索开关）。"""
+"""配置服务：承载配置的业务规则（热键合法性回退、文件夹列表规范化、内容索引选项夹紧）。"""
 
 from __future__ import annotations
 
 from csearch.models.constants import (
+    CONTENT_FLUSH_RANGE,
+    CONTENT_MAX_MB_RANGE,
     DEFAULT_HOTKEY,
+    clean_folders,
     is_valid_hotkey,
-    normalize_folder_path,
 )
 from csearch.models.entities import AppConfig, WindowGeometry
 from csearch.models.ports import ConfigStore
 
 
-def _clean_folders(folders: list[str]) -> list[str]:
-    """排除列表的规范化 + 去重（大小写不敏感，保持首次出现的顺序）。
+def clamp_content_options(max_file_mb: int, flush_seconds: int) -> tuple[int, int]:
+    """把内容索引的两个数值选项夹到合法范围（手改配置写歪了也不会把引擎弄坏）。"""
 
-    为什么收口在服务层：手改配置、目录选择框、剪贴板粘贴都可能把同一个目录写成
-    不同形态（``C:/foo/`` / ``"C:\\foo"``）。不在这里统一成一种形态，列表里就会
-    出现两条一模一样的排除项，而引擎侧的路径比对也会对不上。
-    """
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for folder in folders:
-        normalized = normalize_folder_path(folder)
-        if not normalized:
-            continue
-        key = normalized.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        cleaned.append(normalized)
-    return cleaned
+    def clamp(value: int, low: int, high: int) -> int:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            number = low
+        return max(low, min(high, number))
+
+    return (
+        clamp(max_file_mb, *CONTENT_MAX_MB_RANGE),
+        clamp(flush_seconds, *CONTENT_FLUSH_RANGE),
+    )
+
+
+def _clean_folders(folders: list[str]) -> list[str]:
+    """文件夹列表的规范化 + 去重（排除列表与内容文件夹共用 ``constants.clean_folders``）。"""
+    return clean_folders(folders)
 
 
 class ConfigService:
@@ -39,7 +41,7 @@ class ConfigService:
         self._store = store
 
     def load(self) -> AppConfig:
-        """读取配置；热键非法时回退默认，排除列表规范化去重。
+        """读取配置；热键非法时回退默认，文件夹列表规范化去重，内容选项夹紧。
 
         为什么在服务层做回退：历史/手改配置里可能出现空转热键（纯修饰键、
         末尾多写 ``+`` 等），注册它会变成「按修饰键即唤起窗口」或直接注册失败
@@ -49,6 +51,10 @@ class ConfigService:
         if not is_valid_hotkey(config.hotkey):
             config.hotkey = DEFAULT_HOTKEY
         config.exclude_folders = _clean_folders(config.exclude_folders)
+        config.content_folders = _clean_folders(config.content_folders)
+        config.content_max_file_mb, config.content_flush_seconds = clamp_content_options(
+            config.content_max_file_mb, config.content_flush_seconds
+        )
         return config
 
     def save_window(self, geometry: WindowGeometry) -> None:
@@ -68,3 +74,12 @@ class ConfigService:
         cleaned = _clean_folders(folders)
         self._store.save_exclude_folders(cleaned)
         return cleaned
+
+    def save_content(
+        self, folders: list[str], max_file_mb: int, flush_seconds: int
+    ) -> tuple[list[str], int, int]:
+        """保存内容搜索设置（文件夹规范化去重 + 选项夹紧），返回生效值。"""
+        cleaned = _clean_folders(folders)
+        mb, seconds = clamp_content_options(max_file_mb, flush_seconds)
+        self._store.save_content(cleaned, mb, seconds)
+        return cleaned, mb, seconds

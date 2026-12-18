@@ -31,10 +31,10 @@ import asyncio
 import ui
 
 from csearch.models.constants import (
-    COLUMNS,
     DEFAULT_COL_WIDTHS,
     HEADER_HEIGHT,
     ROW_HEIGHT,
+    columns_for,
 )
 from csearch.models.entities import ResultItem
 from csearch.view.bookmarks import BookmarksPanel
@@ -74,10 +74,15 @@ _row_cache: dict[tuple, tuple[ResultItem, ui.Control]] = {}
 
 
 def _widths_key(state: AppState) -> tuple[int, ...]:
-    """当前生效的列宽（拖拽期间用低频快照，松手后对齐最终宽度）。"""
+    """当前生效的列宽（拖拽期间用低频快照，松手后对齐最终宽度）。
+
+    按当前搜索范围的列集取：内容范围多了「摘要 / 相关度」两列（没有「次数」），
+    宽度元组同时充当行缓存键的一部分，长度不同天然不会串缓存。
+    """
     widths = state.row_width_snap or state.col_widths
     return tuple(
-        widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100)) for col, _, _ in COLUMNS
+        widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
+        for col, _, _ in columns_for(state.scope)
     )
 
 
@@ -106,11 +111,12 @@ def _build_rows(ctx: AppContext, widths: tuple[int, ...]) -> list[ui.Control]:
     state = ctx.state
     selected = state.selected
     mode = _mode_key()
+    scope = state.scope
     used: dict[tuple, tuple[ResultItem, ui.Control]] = {}
     rows: list[ui.Control] = []
 
     for index, item in enumerate(state.results):
-        key = (index, id(item), item.run_count, index in selected, widths, mode)
+        key = (index, id(item), item.run_count, index in selected, widths, mode, scope)
         cached = _row_cache.get(key)
         if cached is not None:
             used[key] = cached
@@ -187,6 +193,24 @@ def _build_row(ctx: AppContext, item: ResultItem, index: int) -> ui.Control:
                 text_align=TEXT_ALIGN[align],
                 no_wrap=True,
             )
+        if col == "snippet":
+            # 内容搜索的命中片段（无命中/文件名搜索时为空）
+            return ui.Text(
+                item.snippet or "—",
+                size=FS["small"],
+                color=secondary if item.snippet else FAINT,
+                no_wrap=True,
+                overflow=ui.TextOverflow.ELLIPSIS,
+            )
+        if col == "rel":
+            # 相关度分量：命中词数 · 词频合计（排序就是按这两项降序）
+            return ui.Text(
+                f"{item.matched} 词 · {item.tf} 次" if item.matched else "",
+                size=FS["small"],
+                color=secondary,
+                text_align=TEXT_ALIGN[align],
+                no_wrap=True,
+            )
         return ui.Text(  # run_count
             str(item.run_count) if item.run_count else "",
             size=FS["small"],
@@ -198,7 +222,7 @@ def _build_row(ctx: AppContext, item: ResultItem, index: int) -> ui.Control:
 
     def _cells() -> list[ui.Control]:
         cells: list[ui.Control] = []
-        for col, _title, align in COLUMNS:
+        for col, _title, align in columns_for(state.scope):
             width = widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
             # 显式宽度：Column/Row 的松约束下不给宽度会收缩到内容尺寸，可点区域随之缩水
             cells.append(
@@ -289,13 +313,14 @@ def _separator(ctx: AppContext, col: str) -> ui.Control:
 
 def _table_header(ctx: AppContext) -> ui.Control:
     state = ctx.state
+    columns = columns_for(state.scope)
     cells: list[ui.Control] = []
-    for col, title, _align in COLUMNS:
+    for col, title, _align in columns:
         width = state.col_widths.get(col, DEFAULT_COL_WIDTHS.get(col, 100))
         cells.append(_header_cell(ctx, col, title, width))
         cells.append(_separator(ctx, col))
     total = sum(
-        state.col_widths.get(c, DEFAULT_COL_WIDTHS.get(c, 100)) for c, _, _ in COLUMNS
+        state.col_widths.get(c, DEFAULT_COL_WIDTHS.get(c, 100)) for c, _, _ in columns
     )
     return ui.Container(
         height=HEADER_HEIGHT,
@@ -396,13 +421,96 @@ def _indexing_card(ctx: AppContext) -> ui.Control:
     )
 
 
-def _empty_hint() -> ui.Control:
+def _empty_hint(scope: str) -> ui.Control:
     """搜到 0 条：走 cs-ui 的整块空态，图标底座 + 主文 + 下一步提示。"""
+    if scope == "content":
+        return ui.empty_block(
+            "没有匹配的文档内容",
+            hint="换个关键词试试；多个词需同时包含，用 OR 表示任一包含",
+            icon=ui.Icons.SEARCH_OFF,
+            height=None,  # 由 Stack 撑开，居中
+        )
     return ui.empty_block(
         "没有匹配的文件",
         hint="换个更短的关键词，或放宽筛选条件",
         icon=ui.Icons.SEARCH_OFF,
         height=None,  # 由 Stack 撑开，居中
+    )
+
+
+def _content_card(
+    title: str, hint: str, icon: str, tone: str, actions: list[ui.Control] | None = None, progress: float = -1.0
+) -> ui.Control:
+    """内容搜索的整块状态卡片（未设置 / 构建中 / 出错）：图标 + 主文 + 提示 + 可选进度/动作。"""
+    controls: list[ui.Control] = [
+        ui.Icon(icon, size=ICON["3xl"], color=tone),
+        ui.Text(title, size=FS["title"], weight=FW["semibold"], color=TEXT),
+        ui.Text(hint, size=FS["body"], color=TEXT_SUB),
+    ]
+    if 0.0 <= progress <= 1.0:
+        controls.append(
+            ui.Container(
+                width=280,
+                content=ui.ProgressBar(
+                    value=progress, height=4, bar_height=4, color=ACCENT
+                ),
+            )
+        )
+    if actions:
+        controls.append(ui.Row(spacing=SP["2"], controls=actions))
+    return ui.Container(
+        expand=True,
+        bgcolor=SURFACE,
+        alignment=ui.Alignment(0, 0),
+        content=ui.Column(
+            alignment=ui.MainAxisAlignment.CENTER,
+            horizontal_alignment=ui.CrossAxisAlignment.CENTER,
+            spacing=SP["3"],
+            controls=controls,
+        ),
+    )
+
+
+def _content_setup_card(ctx: AppContext) -> ui.Control:
+    """内容搜索还没配文件夹：说清要做什么，一键去设置的「内容搜索」页。"""
+    return _content_card(
+        "还没有设置内容搜索文件夹",
+        "添加需要搜索内容的目录（txt / md / 代码 / 配置 / 日志等文本），即可按文档内容搜索。",
+        ui.Icons.DESCRIPTION_OUTLINED,
+        ACCENT,
+        [
+            ui.FilledButton(
+                "去设置",
+                icon=ui.Icons.SETTINGS,
+                on_click=lambda e: ctx.settings.open_content(),
+            )
+        ],
+    )
+
+
+def _content_building_card(ctx: AppContext) -> ui.Control:
+    """内容索引正在对齐（首次建库 / 范围变更 / 重建）：进度 + 说明；出错给重建入口。"""
+    content = ctx.state.content
+    if content.error:
+        return _content_card(
+            "内容索引暂不可用",
+            content.error,
+            ui.Icons.ERROR_OUTLINE,
+            danger(),
+            [
+                ui.FilledButton(
+                    "重建索引",
+                    icon=ui.Icons.REFRESH,
+                    on_click=lambda e: ctx.settings.rebuild_content_index(),
+                )
+            ],
+        )
+    return _content_card(
+        "正在建立内容索引",
+        content.message or "正在为文本文档建立内容索引，稍等即可搜索",
+        ui.Icons.HOURGLASS_TOP,
+        ACCENT,
+        progress=content.progress,
     )
 
 
@@ -425,6 +533,8 @@ def Results(ctx: AppContext):
             # 拖拽期间 col_widths 每帧都在变，若直接依赖它就会每帧整批重建所有行。
             # 生效列宽在拖拽时取低频快照（row_width_snap），松手才对齐最终值。
             widths_key,
+            # 切换搜索范围 → 列集变了（内容模式多「摘要 / 相关度」），行要重建
+            state.scope,
             # 明暗切换要重算行的语义色（见 _mode_key）
             state.theme_mode,
         ],
@@ -438,6 +548,15 @@ def Results(ctx: AppContext):
         )
 
     empty_query = not state.query.strip()
+    # 内容卡片的「外观输入」：只取重绘相关字段（不含 generation / docs 计数），
+    # 于是后台内容增量更新（generation +1）不会白白重算整棵结果树。
+    content_card = (
+        state.content.ready,
+        state.content.building,
+        state.content.progress,
+        state.content.message,
+        state.content.error,
+    )
 
     def _build() -> ui.Control:
         if not state.engine_ok:
@@ -451,6 +570,16 @@ def Results(ctx: AppContext):
         if empty_query:
             _clear_row_cache()
             return BookmarksPanel(ctx)
+
+        # 内容搜索的两张引导卡片：没配文件夹 → 引导去设置；索引未就绪 → 构建进度。
+        # 放在空查询之后：空搜索框永远展示书签面板，与搜索范围无关。
+        if state.scope == "content":
+            if not state.content_folders:
+                _clear_row_cache()
+                return _content_setup_card(ctx)
+            if not state.content.ready:
+                _clear_row_cache()
+                return _content_building_card(ctx)
 
         # 注意：ui.Scrollbar 是滚动条「配置对象」而非容器控件，必须通过 ListView 的
         # scroll= 属性传入；把它当控件包裹 content 会在挂载该分支时使组件 fiber 失效
@@ -483,7 +612,7 @@ def Results(ctx: AppContext):
                 )
             )
         if not state.searching and not rows:
-            overlay.append(_empty_hint())
+            overlay.append(_empty_hint(state.scope))
 
         return ui.Column(
             expand=True,
@@ -505,6 +634,9 @@ def Results(ctx: AppContext):
         [
             rows,
             empty_query,
+            state.scope,
+            content_card,
+            state.content_folders,
             state.engine_ok,
             state.engine_ready,
             state.engine_msg,
