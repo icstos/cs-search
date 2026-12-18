@@ -30,6 +30,10 @@ class SessionViewModel:
         self.state = ctx.state
         #: 只读模式的提示只弹一次，避免每次状态轮询都打扰
         self._readonly_hinted = False
+        #: 启动自动提权是否已评估过（只评估一次；配了关就只留手动入口）
+        self._auto_elevate_tried = False
+        #: 配置项 ``elevate_on_start``（init 时从配置回填：启动时只读是否自动提权重启）
+        self._elevate_on_start = True
 
     # ------------------------------------------------------------------ 初始化
     async def init(self) -> None:
@@ -40,6 +44,7 @@ class SessionViewModel:
         status = await self._s.session.start_background()
         self.apply_engine_status(status)
         config = self._s.config.load()
+        self._elevate_on_start = config.elevate_on_start
         self.state.engine_version = self._s.search.version
         self.state.bookmarks = self._s.bookmarks.load()
         self.state.theme_mode = config.theme
@@ -65,17 +70,11 @@ class SessionViewModel:
         # 为什么必须在启动时做（改前先读）：读不了 USN 就意味着索引永远停在落盘时刻，
         # 用户新建/改名/删除的文件都不会出现 —— 而界面既不报错也不提示，用户只会
         # 认为「搜索坏了」。这是本软件在普通权限下最容易被当成 BUG 的行为。
-        # ``ELEVATED_ENV`` 防止「用户点了 UAC 的取消 → 重启后仍非管理员 → 再弹」的死循环。
-        already_tried = bool(os.environ.get(ELEVATED_ENV))
-        if (
-            self.state.engine_readonly
-            and config.elevate_on_start
-            and not already_tried
-            and self._s.files.relaunch_elevated()
-        ):
-            self._s.toast("正在以管理员身份重启，以启用实时同步…")
-            asyncio.create_task(self._ctx.window.quit())
-            return
+        #
+        # 注意：**不能在这里判只读** —— 上面那个 ``status`` 是「引擎刚构造」那一刻的
+        # 快照（索引还在后台加载，``ready`` 几乎必为 False），拿它判 ``engine_readonly``
+        # 永远不成立，启动自动提权因此静默失效（只剩状态栏手动按钮）。现改到
+        # ``watch_index``：轮询里真正看到「就绪 + 只读」时再触发（见 ``_maybe_auto_elevate``）。
 
         # 索引构建是后台线程：这里常驻轮询进度，直到就绪（就绪后降为低频刷新计数）。
         asyncio.create_task(self.watch_index())
@@ -122,6 +121,37 @@ class SessionViewModel:
                 asyncio.create_task(self._ctx.search.run_search())
             was_ready = status.ready
             self.refresh_content_status()
+            if self._maybe_auto_elevate(status):
+                return
+
+    def _maybe_auto_elevate(self, status: EngineStatus) -> bool:
+        """启动自动提权：首次看到「索引就绪且只读」时按配置以管理员重启一次。
+
+        为什么放轮询里而不放 ``init``（改前先读）：``init`` 拿到的状态快照是引擎刚
+        构造那一刻的（索引还在后台加载，``ready=False``），在那里判「只读」永远不成立
+        —— 「启动时自动提权重启一次」因此从没生效过。
+
+        ``ELEVATED_ENV``：提权子进程带 ``--elevated`` 标记 → 计作「已试过」；若它仍只读
+        （用户在 UAC 里点了取消），不能再次弹 UAC（否则无限循环）。
+
+        Args:
+            status: 本拍轮询到的引擎状态。
+
+        Returns:
+            True 表示已拉起提权重启（调用方应结束轮询：旧进程马上退出）。
+        """
+        if self._auto_elevate_tried:
+            return False
+        if not (status.ready and status.action == "elevate"):
+            return False
+        self._auto_elevate_tried = True
+        if not self._elevate_on_start or os.environ.get(ELEVATED_ENV):
+            return False
+        if not self._s.files.relaunch_elevated():
+            return False
+        self._s.toast("正在以管理员身份重启，以启用实时同步…")
+        asyncio.create_task(self._ctx.window.quit())
+        return True
 
     def refresh_content_status(self) -> None:
         """轮询内容索引状态（纯内存读）：变了才回写状态；刚就绪且有输入 → 补一次搜索。

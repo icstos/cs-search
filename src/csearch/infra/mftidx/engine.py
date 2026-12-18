@@ -36,6 +36,7 @@ from csearch.infra.mftidx.usn import (
     JournalInfo,
     UsnError,
     UsnRecord,
+    create_journal,
     open_volume_handle,
     query_journal,
     read_journal,
@@ -242,7 +243,10 @@ class IndexManager:
     def stop(self) -> None:
         self._stop.set()
         for vol in self.volumes:
-            self._save_volume(vol)
+            # 只读卷（当前进程没卷句柄权限）：内存里的索引与磁盘完全一致，不需要回写 ——
+            # 回写反而会在「提权重启」时与同时起步的提权子进程抢同一个索引文件
+            if vol.index is not None and not vol.readonly:
+                self._save_volume(vol)
 
     def retry(self) -> None:
         """重新跑一遍初始化（上次可能因权限 / 占用失败）。"""
@@ -461,7 +465,7 @@ class IndexManager:
         while True:
             busy = False
             changed = False
-            flipped_readonly = False
+            status_dirty = False
             for runtime in self.volumes:
                 if runtime.index is None or runtime.readonly:
                     continue
@@ -470,8 +474,13 @@ class IndexManager:
                 try:
                     changed |= self._apply_usn(runtime)
                 except UsnError:
-                    runtime.readonly = True  # 日志失效（被删除 / 重建）
-                    flipped_readonly = True
+                    # 游标失效（日志被覆盖 / 被重建）：不能当「只读」处理（那是权限问题，
+                    # 提权也修不好 —— 用户看到的「提权刷新失效」就是这个）。
+                    # read_journal 的契约写明：这种情况调用方必须全量重建该卷。
+                    if self._recover_usn(runtime):
+                        status_dirty = True
+                        changed = True
+                    continue
                 except OSError:
                     continue
                 if runtime.pending:
@@ -480,7 +489,7 @@ class IndexManager:
                     changed and time.monotonic() - runtime.last_save > SAVE_INTERVAL_SECONDS
                 ):
                     self._save_volume(runtime)
-            if changed or flipped_readonly:
+            if changed or status_dirty:
                 self._publish_ready()
                 self._bump()
             # 还在消化启动积压 → 不歇，立刻追下一拍（CPU 只在积压期间短暂吃满）
@@ -490,6 +499,44 @@ class IndexManager:
                 continue
             if self._stop.wait(INDEX_REFRESH_TICK_MS / 1000):
                 return
+
+    def _recover_usn(self, runtime: VolumeRuntime) -> bool:
+        """USN 游标失效 → 用 ``$MFT`` 全量重建该卷（而不是退回只读）。
+
+        典型场景正是「提权刷新」：非管理员运行时索引用不了 USN，游标停在落盘时刻；
+        过一阵以管理员重启，游标已经落后到日志被覆盖（``read_journal`` 报
+        ``UsnError``：起始 USN 早于日志最旧记录）。旧实现把 ``UsnError`` 当成「日志
+        失效 → ``readonly``」，于是**提权后的新进程仍然显示「只读 · 提权刷新」**，
+        怎么点都回不到可增量状态。日志被重建（journal id 变了）同理。
+
+        重建后 ``next_usn`` / ``journal_id`` 都取当下值，增量从此恢复；日志真没了
+        （查询失败且重建也失败）才是真只读。
+
+        Args:
+            runtime: USN 读取报错的卷。
+
+        Returns:
+            True 表示该卷状态发生了变化（重建成功，或只能退回只读）—— 调用方需重发布状态。
+        """
+        root = runtime.root
+        try:
+            with open_volume_handle(root) as handle:
+                try:
+                    journal = query_journal(handle)
+                except UsnError:
+                    # 日志被删除：重建一个空日志（之后靠全量重建补上内容）
+                    create_journal(handle)
+                    journal = query_journal(handle)
+        except (UsnError, OSError):
+            runtime.readonly = True  # 连日志都拿不到：真只读（界面给出提权引导）
+            return True
+        if self._stop.is_set():
+            return False
+        self._set(ready=False, message=f"USN 游标已失效，正在重建 {root} 索引…", progress=0.0)
+        ok = self._build_volume(runtime, journal, base=0.0, span=1.0)
+        if not ok:
+            runtime.readonly = True
+        return True
 
     @staticmethod
     def _caught_up(runtime: VolumeRuntime) -> bool:
