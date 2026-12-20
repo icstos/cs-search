@@ -273,5 +273,10 @@ def run() -> None:
     # 从而不会在用户拒绝 UAC 后无限重试（每次拒绝都会再弹一次 UAC 是不可接受的）。
     if ELEVATED_FLAG in sys.argv:
         os.environ[ELEVATED_ENV] = "1"
+        # 兜底隐藏控制台：常规入口（main.py）已在导入重模块前藏过；``csearch`` 脚本 /
+        # 打包 exe 等其他入口走到这里才藏。只藏「仅附着本进程」的控制台（见 _console）
+        from csearch._console import hide_owned_console
+
+        hide_owned_console()
     # Flet 1.0 默认 AppView.FLET_APP 即桌面原生窗口
     ui.run(boot, assets_dir=_ASSETS_DIR)

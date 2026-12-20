@@ -17,6 +17,48 @@ from csearch.models.entities import ResultItem
 from csearch.models.ports import Screen
 
 
+def _sibling_pythonw(executable: str) -> str | None:
+    """与解释器同目录的 ``pythonw.exe``（存在才返回）；非 Windows / 非 python.exe 返回 None。
+
+    只替换名为 ``python.exe`` 的解释器：已经是 pythonw / 其它启动器（如 py.exe）
+    不猜它的 GUI 版本叫什么名字。
+    """
+    if os.name != "nt":
+        return None
+    exe = Path(executable)
+    if exe.name.lower() != "python.exe":
+        return None
+    candidate = exe.with_name("pythonw.exe")
+    return str(candidate) if candidate.is_file() else None
+
+
+def elevated_launch(
+    *,
+    executable: str,
+    frozen: bool,
+    main_script: Path | None,
+    cwd: str,
+) -> tuple[str, str, str]:
+    """计算提权重启子进程的 ``(可执行文件, 参数串, 工作目录)``（纯函数，便于单测）。
+
+    为什么优先 pythonw（改前先读）：``ShellExecuteW(..., "runas", ...)`` 拉起控制台
+    子系统解释器时，Windows 会为子进程新建一个**专属控制台窗口**并常驻任务栏 ——
+    界面已有一个窗口，那个 python.exe 黑框既多余，又被误关时直接硬杀进程（绕过退出
+    落盘）。``pythonw.exe`` 是 GUI 子系统，压根不分配控制台，一个都不会有。
+    - 开发态：同目录有 pythonw.exe 就用它；缺失时才退回 python.exe（由子进程最早处
+      ``csearch._console.hide_owned_console`` 兜底藏掉专属控制台）。
+    - 打包态：直接重启自身 exe（窗口子系统天然无控制台；若是控制台子系统同样被兜底）。
+    - 参数：优先项目根的 ``main.py``（绝对路径加引号，路径带空格也能启动）；找不到
+      再退回 ``-m csearch``。工作目录沿用调用方 ``cwd``，相对路径语义不变。
+    """
+    if frozen:
+        return executable, ELEVATED_FLAG, cwd
+    exe = _sibling_pythonw(executable) or executable
+    if main_script is not None and main_script.exists():
+        return exe, f'"{main_script}" {ELEVATED_FLAG}', cwd
+    return exe, f"-m csearch {ELEVATED_FLAG}", cwd
+
+
 class SystemFileOps:
     """FileOps 端口的系统实现。"""
 
@@ -101,19 +143,25 @@ class SystemFileOps:
         """以管理员身份重新启动本程序（NTFS 索引构建/刷新需要卷句柄权限）。
 
         用 ShellExecuteW 的 ``runas`` 触发 UAC；返回 False 表示未拉起（用户可能取消）。
-        打包态直接重启 exe，开发态重新执行 ``main.py``（项目根定位见 __file__ 层级）。
+        子进程的 exe / 参数 / 工作目录由纯函数 :func:`elevated_launch` 计算：开发态优先
+        换 pythonw.exe（不驻留 python.exe 控制台窗口，详见函数注释），打包态重启自身 exe。
         """
         try:
-            if getattr(sys, "frozen", False):
-                exe, params = sys.executable, ELEVATED_FLAG
-            else:
-                exe = sys.executable
-                root = Path(__file__).resolve().parents[3]
-                main = root / "main.py"
-                target = f'"{main}"' if main.exists() else "-m csearch"
-                params = f"{target} {ELEVATED_FLAG}"
+            frozen = bool(getattr(sys, "frozen", False))
+            # src/csearch/infra/file_ops.py 的上三级为项目根（仅开发态需要）
+            main = (
+                None
+                if frozen
+                else Path(__file__).resolve().parents[3] / "main.py"
+            )
+            exe, params, workdir = elevated_launch(
+                executable=sys.executable,
+                frozen=frozen,
+                main_script=main,
+                cwd=os.getcwd(),
+            )
             result = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", exe, params, os.getcwd(), 1
+                None, "runas", exe, params, workdir, 1
             )
             return int(result) > 32
         except Exception:  # noqa: BLE001

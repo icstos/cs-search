@@ -17,6 +17,16 @@ _SRC = _ROOT / "src"
 if str(_SRC) not in sys.path and (_SRC / "csearch").exists():
     sys.path.insert(0, str(_SRC))
 
+# 提权子进程（ShellExecute runas 拉起 python.exe）会拿到一个专属控制台窗口：在
+# 这里、导入重模块之前先藏掉，避免 UAC 通过后闪出黑框。安全边界见 _console.py
+# （只藏「仅附着本进程」的控制台，终端里手动 --elevated 启动不会动用户终端）。
+from csearch.models.constants import ELEVATED_FLAG  # noqa: E402
+
+if ELEVATED_FLAG in sys.argv:
+    from csearch._console import hide_owned_console  # noqa: E402
+
+    hide_owned_console()
+
 from csearch.bootstrap import run  # noqa: E402
 
 if __name__ == "__main__":

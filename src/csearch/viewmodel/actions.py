@@ -159,8 +159,15 @@ class ActionsViewModel:
 
     # ------------------------------------------------------------------ 索引补救
     def relaunch_elevated(self) -> None:
-        """以管理员身份重启（MFT/USN 读取需要卷句柄权限）。"""
+        """以管理员身份重启（MFT/USN 读取需要卷句柄权限）。
+
+        同一进程只拉起一次：连点按钮 / 与启动自动提权撞车时，第二次直接忽略
+        （否则会弹多份 UAC、拉起多个管理员实例）。
+        """
+        if self.state.elevating or self.state.quitting:
+            return
         if self._s.files.relaunch_elevated():
+            self.state.elevating = True
             self._s.toast("正在以管理员身份重启 CSearch…")
             asyncio.create_task(self._ctx.window.quit())
         else:

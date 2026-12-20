@@ -1,6 +1,7 @@
 .workbuddy
 .cowork-temp
 screenshots
+.loomy*
 # --- START: template .gitignore  ---
 
 # custom path

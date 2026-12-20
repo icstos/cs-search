@@ -153,6 +153,8 @@ class SessionViewModel:
         """
         if self._auto_elevate_tried:
             return False
+        if self.state.elevating:  # 手动入口已拉起过（同一进程不再弹第二次 UAC）
+            return False
         if not (status.ready and status.action == "elevate"):
             return False
         self._auto_elevate_tried = True
@@ -160,6 +162,7 @@ class SessionViewModel:
             return False
         if not self._s.files.relaunch_elevated():
             return False
+        self.state.elevating = True
         self._s.toast("正在以管理员身份重启，以启用实时同步…")
         asyncio.create_task(self._ctx.window.quit())
         return True

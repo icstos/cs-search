@@ -110,7 +110,12 @@ class WindowViewModel:
 
     # ------------------------------------------------------------------ 退出
     async def quit(self) -> None:
-        """真正退出：停热键/托盘/滚轮/索引监听，再销毁窗口。"""
+        """真正退出：停热键/托盘/滚轮/索引监听，再销毁窗口。
+
+        销毁窗口必须限时：提权重启靠「旧进程退出」把窗口让给新实例，客户端无响应时
+        无限等下去会让旧的 python.exe 永远驻留。索引已在 ``session.stop()`` 里落盘，
+        超时后直接进程退出是安全的（最多没等客户端优雅收尾）。
+        """
         if self.state.quitting:
             return
         self.state.quitting = True
@@ -118,6 +123,6 @@ class WindowViewModel:
         self._s.session.stop()
         try:
             self._s.window.set_prevent_close(False)
-            await self._s.window.destroy()  # 协程必须 await
+            await asyncio.wait_for(self._s.window.destroy(), timeout=3.0)
         except Exception:  # noqa: BLE001
             os._exit(0)
