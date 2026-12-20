@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -98,7 +98,9 @@ class SqliteRunHistory:
         paths = [p for p in paths if p]
         if not paths:
             return
-        now = datetime.now()
+        # 时区感知的 UTC 时间：sqlmodel 0.0.51 的 datetime 类型拒绝无时区值（绑定时
+        # 抛 ValueError，被本方法的静默容错吞掉 → 次数永远不落的隐病）
+        now = datetime.now(UTC)
         try:
             from sqlmodel import Session
 
@@ -119,7 +121,7 @@ class SqliteRunHistory:
         """右键设置运行次数（upsert）。"""
         if not path or count < 0:
             return
-        now = datetime.now()
+        now = datetime.now(UTC)
         try:
             from sqlmodel import Session
 
@@ -132,5 +134,31 @@ class SqliteRunHistory:
                     row.run_count = count
                     row.last_run = now
                 session.commit()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def rename_path(self, old_path: str, new_path: str) -> None:
+        """重命名后把运行次数迁到新路径（旧路径无记录则不动；新路径旧记录被覆盖）。
+
+        用 Core 语句而不是 ORM 的 get/add/delete：``last_run`` 原样搬过去，不经过
+        datetime 绑定（sqlmodel 0.0.51 对无时区 datetime 会拒绝写入；ORM 路径就
+        静默失败）。表名 / 主键由模型定义，统一走 ``model.__table__``。
+        """
+        if not old_path or not new_path or old_path == new_path:
+            return
+        try:
+            from sqlalchemy import delete, select, update
+
+            table = _model().__table__
+            with _db().begin() as conn:
+                exists = conn.execute(
+                    select(table.c.path).where(table.c.path == old_path)
+                ).first()
+                if exists is None:
+                    return
+                conn.execute(delete(table).where(table.c.path == new_path))
+                conn.execute(
+                    update(table).where(table.c.path == old_path).values(path=new_path)
+                )
         except Exception:  # noqa: BLE001
             pass

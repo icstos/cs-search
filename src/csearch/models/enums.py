@@ -18,6 +18,7 @@ class DialogKind(StrEnum):
     BOOKMARK = "bookmark"
     SIZE = "size"
     RUN_COUNT = "run_count"
+    RENAME = "rename"
     SETTINGS = "settings"
 
 

@@ -6,14 +6,17 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wt
 import os
 import subprocess
 import sys
 import webbrowser
 from pathlib import Path
 
-from csearch.models.constants import ELEVATED_FLAG
+from csearch.infra.clipboard_files import set_file_clipboard
+from csearch.models.constants import APP_TITLE, ELEVATED_FLAG
 from csearch.models.entities import ResultItem
+from csearch.models.filename import invalid_name_reason
 from csearch.models.ports import Screen
 
 
@@ -57,6 +60,32 @@ def elevated_launch(
     if main_script is not None and main_script.exists():
         return exe, f'"{main_script}" {ELEVATED_FLAG}', cwd
     return exe, f"-m csearch {ELEVATED_FLAG}", cwd
+
+
+#: ShellExecuteExW 的 fMask：调用 IDList 谓词（"properties" 必须带）
+_SEE_MASK_INVOKEIDLIST = 0x0000000C
+
+
+class _ShellExecuteInfoW(ctypes.Structure):
+    """SHELLEXECUTEINFOW（ctypes.wintypes 未内置；字段顺序与 shellapi.h 一致）。"""
+
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("fMask", wt.ULONG),
+        ("hwnd", wt.HWND),
+        ("lpVerb", wt.LPCWSTR),
+        ("lpFile", wt.LPCWSTR),
+        ("lpParameters", wt.LPCWSTR),
+        ("lpDirectory", wt.LPCWSTR),
+        ("nShow", ctypes.c_int),
+        ("hInstApp", wt.HINSTANCE),
+        ("lpIDList", ctypes.c_void_p),
+        ("lpClass", wt.LPCWSTR),
+        ("hkeyClass", wt.HKEY),
+        ("dwHotKey", wt.DWORD),
+        ("hIcon", wt.HANDLE),
+        ("hProcess", wt.HANDLE),
+    ]
 
 
 class SystemFileOps:
@@ -105,6 +134,81 @@ class SystemFileOps:
     def copy_names(self, items: list[ResultItem]) -> str | None:
         """仅复制文件名到剪贴板。返回错误信息或 None。"""
         return self._copy_to_clipboard("\n".join(i.name for i in items))
+
+    def copy_files(self, items: list[ResultItem]) -> str | None:
+        """复制文件对象到剪贴板（CF_HDROP）：资源管理器 Ctrl+V 粘贴出副本。"""
+        return set_file_clipboard([i.full_path for i in items], cut=False, title=APP_TITLE)
+
+    def cut_files(self, items: list[ResultItem]) -> str | None:
+        """剪切文件对象到剪贴板（CF_HDROP + 移动语义）：资源管理器粘贴时移动原文件。"""
+        return set_file_clipboard([i.full_path for i in items], cut=True, title=APP_TITLE)
+
+    def rename(self, path: str, new_name: str) -> tuple[str | None, str | None]:
+        """同目录重命名（不移动）。返回 (新完整路径, 错误信息)。
+
+        仅大小写变化（readme.txt → Readme.txt）在 NTFS 上是合法的：不能用
+        ``exists(新路径)`` 拦截 — 大小写不敏感下那正是它自己。
+        """
+        if os.name != "nt":
+            return None, "仅支持 Windows 文件系统"
+        reason = invalid_name_reason(new_name)
+        if reason:
+            return None, reason
+        parent = os.path.dirname(path)
+        new_path = os.path.join(parent, new_name)
+        if new_path == path:
+            return path, None  # 名称未变：调用方自行判断为无操作
+        try:
+            if new_path.casefold() != path.casefold() and os.path.exists(new_path):
+                return None, "同一文件夹下已存在同名文件或文件夹"
+            os.rename(path, new_path)
+        except FileNotFoundError:
+            return None, "文件不存在或已被移动"
+        except FileExistsError:
+            return None, "同一文件夹下已存在同名文件或文件夹"
+        except PermissionError:
+            return None, "没有权限重命名该项目（可能正被其它程序占用）"
+        except OSError as e:  # noqa: BLE001
+            return None, str(e)
+        return new_path, None
+
+    def show_properties(self, path: str) -> str | None:
+        """打开系统「属性」对话框（ShellExecuteExW 的 properties 谓词）。
+
+        以主窗口为父窗口：属性页成为窗口的模态子窗，不会开在 CSearch 背后。
+        在独立线程里调用时先 CoInitializeEx(STA)，否则部分属性页扩展（COM）会失败。
+        """
+        try:
+            ole32 = ctypes.windll.ole32
+            initialized = False
+            try:
+                if ole32.CoInitializeEx(None, 0x2) in (0, 1):  # S_OK / S_FALSE
+                    initialized = True
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+                user32.FindWindowW.restype = wt.HWND
+                shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+                shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_ShellExecuteInfoW)]
+                shell32.ShellExecuteExW.restype = wt.BOOL
+                hwnd = user32.FindWindowW(None, APP_TITLE)
+                sei = _ShellExecuteInfoW()
+                sei.cbSize = ctypes.sizeof(sei)
+                sei.fMask = _SEE_MASK_INVOKEIDLIST
+                sei.hwnd = hwnd
+                sei.lpVerb = "properties"
+                sei.lpFile = path
+                sei.nShow = 1  # SW_SHOWNORMAL
+                if shell32.ShellExecuteExW(ctypes.byref(sei)):
+                    return None
+                return f"错误码 {ctypes.get_last_error()}"
+            finally:
+                if initialized:
+                    ole32.CoUninitialize()
+        except Exception as e:  # noqa: BLE001
+            return str(e)
 
     def delete_to_trash(self, items: list[ResultItem]) -> tuple[list[str], list[str]]:
         """删除选中项到回收站（无需确认，可恢复）。返回 (成功删除的路径, 错误信息)。"""

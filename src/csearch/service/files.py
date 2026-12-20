@@ -9,7 +9,7 @@ from csearch.models.ports import FileOps
 
 
 class FileService:
-    """打开 / 定位 / 复制 / 删除 / 管理员重启。"""
+    """打开 / 定位 / 复制 / 删除 / 重命名 / 属性 / 管理员重启。"""
 
     def __init__(self, ops: FileOps) -> None:
         self._ops = ops
@@ -25,6 +25,20 @@ class FileService:
 
     async def copy_names(self, items: list[ResultItem]) -> str | None:
         return await asyncio.to_thread(self._ops.copy_names, items)
+
+    async def copy_files(self, items: list[ResultItem]) -> str | None:
+        """复制文件对象到剪贴板（资源管理器可粘贴副本）。"""
+        return await asyncio.to_thread(self._ops.copy_files, items)
+
+    async def cut_files(self, items: list[ResultItem]) -> str | None:
+        """剪切文件对象到剪贴板（资源管理器粘贴时移动）。"""
+        return await asyncio.to_thread(self._ops.cut_files, items)
+
+    async def rename(self, path: str, new_name: str) -> tuple[str | None, str | None]:
+        return await asyncio.to_thread(self._ops.rename, path, new_name)
+
+    async def show_properties(self, path: str) -> str | None:
+        return await asyncio.to_thread(self._ops.show_properties, path)
 
     async def delete_to_trash(
         self, items: list[ResultItem]

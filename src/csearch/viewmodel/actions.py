@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import asyncio
+import ntpath
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from csearch.models.entities import ResultItem
 from csearch.models.enums import DialogKind
+from csearch.models.filename import ext_of, invalid_name_reason
 
 if TYPE_CHECKING:
     from csearch.viewmodel.context import AppContext
@@ -24,6 +26,8 @@ class ActionsViewModel:
         self._ctx = ctx
         self._s = ctx.services
         self.state = ctx.state
+        #: 重命名进行中（防重复提交：第一次还在等文件系统，第二次又会撞旧路径）
+        self._renaming = False
 
     # ------------------------------------------------------------------ 运行次数
     def request_run_count(self, index: int) -> None:
@@ -122,6 +126,111 @@ class ActionsViewModel:
             return
         error = await self._s.files.copy_names(items)
         self._s.toast(f"复制失败：{error}" if error else f"已复制 {len(items)} 个文件名")
+
+    async def copy_files(self) -> None:
+        """复制选中文件到剪贴板（CF_HDROP）：资源管理器 Ctrl+V 粘贴出副本。"""
+        items = self._ctx.selection.selected_items()
+        if not items:
+            self._s.toast("未选中任何文件")
+            return
+        error = await self._s.files.copy_files(items)
+        self._s.toast(
+            f"复制失败：{error}" if error else f"已复制 {len(items)} 项到剪贴板"
+        )
+
+    async def cut_files(self) -> None:
+        """剪切选中文件到剪贴板（移动语义）：资源管理器 Ctrl+V 粘贴即移动原文件。"""
+        items = self._ctx.selection.selected_items()
+        if not items:
+            self._s.toast("未选中任何文件")
+            return
+        error = await self._s.files.cut_files(items)
+        self._s.toast(
+            f"剪切失败：{error}"
+            if error
+            else f"已剪切 {len(items)} 项，到资源管理器粘贴即可移动"
+        )
+
+    # ------------------------------------------------------------------ 重命名
+    def request_rename(self, index: int) -> None:
+        """打开重命名对话框（右键菜单 / F2）：目标为指定行，单文件操作。"""
+        if self.state.dialog is not None:
+            return
+        if not (0 <= index < len(self.state.results)):
+            self._s.toast("未选中任何文件")
+            return
+        item = self.state.results[index]
+        self.state.rename_path = item.full_path
+        self.state.rename_text = item.name
+        self.state.dialog = DialogKind.RENAME
+
+    def confirm_rename(self) -> None:
+        """确认重命名：校验名称后调文件系统；成功才关对话框（失败留着让用户改）。"""
+        if self.state.dialog is not DialogKind.RENAME or self._renaming:
+            return
+        old_path = self.state.rename_path
+        new_name = self.state.rename_text
+        if not old_path:
+            self.state.dialog = None
+            return
+        if new_name == ntpath.basename(old_path):
+            self.state.dialog = None  # 名称未改：与资源管理器一致，直接关闭
+            return
+        reason = invalid_name_reason(new_name)
+        if reason:
+            self._s.toast(reason)
+            return
+        self._renaming = True
+        asyncio.create_task(self._do_rename(old_path, new_name))
+
+    async def _do_rename(self, old_path: str, new_name: str) -> None:
+        try:
+            new_path, error = await self._s.files.rename(old_path, new_name)
+            if error or not new_path:
+                self._s.toast(f"重命名失败：{error or '未知错误'}")
+                return
+            self.state.dialog = None
+            self._apply_renamed(old_path, new_path)
+            await self._s.history.rename_path(old_path, new_path)
+            self._s.toast(f"已重命名为「{ntpath.basename(new_path)}」")
+        finally:
+            self._renaming = False
+
+    def _apply_renamed(self, old_path: str, new_path: str) -> None:
+        """重命名成功后立即更新结果行（不等 USN 同步；只读模式下 USN 不会来）。
+
+        只换目标那一行的对象（其余行复用同一对象，行控件缓存零重建）；
+        内容模式记在完整路径上的「展开全部」状态同步迁到新路径。
+        """
+        name = ntpath.basename(new_path)
+        changed = False
+        rows: list[ResultItem] = []
+        for row in self.state.results:
+            if row.full_path == old_path:
+                rows.append(
+                    replace(row, name=name, full_path=new_path, ext=ext_of(name))
+                )
+                changed = True
+            else:
+                rows.append(row)
+        if changed:
+            self.state.results = rows
+        if old_path in self.state.expanded_matches:
+            expanded = set(self.state.expanded_matches)
+            expanded.discard(old_path)
+            expanded.add(new_path)
+            self.state.expanded_matches = expanded
+
+    # ------------------------------------------------------------------ 属性
+    async def show_properties(self, index: int) -> None:
+        """打开系统「属性」对话框（右键菜单）：目标为右键所在行。"""
+        if not (0 <= index < len(self.state.results)):
+            self._s.toast("未选中任何文件")
+            return
+        path = self.state.results[index].full_path
+        error = await self._s.files.show_properties(path)
+        if error:
+            self._s.toast(f"打开属性失败：{error}")
 
     async def open_folder(self, index: int) -> None:
         """双击路径列：在资源管理器中打开对应文件夹。"""

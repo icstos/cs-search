@@ -111,6 +111,9 @@ class AppState:
     size_max: str = ""
     run_count_text: str = "0"
     run_count_path: str = ""
+    #: 重命名对话框：目标文件的当前完整路径 + 正在编辑的新名称
+    rename_path: str = ""
+    rename_text: str = ""
 
     # ---- 右键菜单覆盖层（页面逻辑坐标；MenuKind 为 None 表示未打开） ----
     menu_kind: MenuKind | None = None

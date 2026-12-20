@@ -76,6 +76,19 @@ class SelectionViewModel:
         if index not in self.state.selected:
             self.state.selected, self.state.anchor = {index}, index
 
+    def lead_index(self) -> int:
+        """当前「焦点行」：锚点行（多选时最后主选的那一行），无效则取首个选中行。
+
+        供 F2 重命名等只作用于单个目标的操作使用：多选状态下也只动焦点行，
+        与资源管理器一致。无选中返回 -1。
+        """
+        rows = self.state.results
+        if 0 <= self.state.anchor < len(rows):
+            return self.state.anchor
+        if self.state.selected:
+            return min(i for i in self.state.selected if i < len(rows))
+        return -1
+
     # ------------------------------------------------------------------ 鼠标
     def on_row_click(self, index: int, col: str | None = None) -> None:
         """行单击：按 Ctrl/Shift 多选，否则单选；双击时间窗内二次点击按列执行动作。"""

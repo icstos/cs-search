@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 from csearch.models.entities import KeyStroke
@@ -13,12 +14,17 @@ from csearch.models.enums import Focus
 if TYPE_CHECKING:
     from csearch.viewmodel.context import AppContext
 
+#: 对话框关闭后的「按键冷却期」（秒）：同一次 Enter 的页面事件可能晚于提交事件到达，
+#: 冷却期内忽略页面快捷键，避免确认对话框后又把选中文件打开
+_DIALOG_CLOSE_GRACE = 0.25
+
 
 class KeyboardViewModel:
     """页面级快捷键路由。"""
 
     def __init__(self, ctx: AppContext) -> None:
         self._ctx = ctx
+        self._s = ctx.services
         self.state = ctx.state
 
     async def handle(self, stroke: KeyStroke) -> None:
@@ -31,6 +37,16 @@ class KeyboardViewModel:
             self._ctx.menu,
         )
 
+        # 模态对话框是键盘归属地：打开期间页面快捷键全部让位（否则 Delete 会删掉
+        # 对话框背后的结果、Enter 确认后会接着把选中的文件打开——按键穿透）。
+        # Esc 在这里统一关闭对话框（与桌面软件的取消习惯一致）。
+        if state.dialog is not None:
+            if key == "escape":
+                state.dialog = None
+            return
+        if time.monotonic() - self._s.dialog_closed_at < _DIALOG_CLOSE_GRACE:
+            return  # 对话框刚关：吞掉同一次按键的页面事件（防 Enter 穿透）
+
         match (ctrl, key):
             case (False, "f5"):
                 await search.run_search(keep_selection=True)
@@ -40,6 +56,12 @@ class KeyboardViewModel:
                 await actions.reveal_selected()
             case (True, "a"):
                 state.selected, state.anchor = set(range(len(state.results))), 0
+            case (True, "c") if state.focus == Focus.LIST:
+                await actions.copy_files()  # 复制文件对象（搜索框里 Ctrl+C 仍拷文字）
+            case (True, "x") if state.focus == Focus.LIST:
+                await actions.cut_files()
+            case (False, "f2") if state.focus == Focus.LIST:
+                actions.request_rename(selection.lead_index())
             case (False, "escape") if state.menu_kind is not None:
                 menu.close()  # 右键菜单优先被 Esc 关掉，避免误清空搜索框
             case (False, "escape") if state.focus == Focus.LIST:

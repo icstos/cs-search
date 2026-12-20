@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import ui
 
@@ -65,6 +66,8 @@ _THEME_CHOICES: tuple[tuple[str, str], ...] = (
 
 #: 当前挂载的 (对话框种类, 壳控件)。关闭时清空，下次打开按最新状态重建。
 _mounted: tuple[DialogKind, ui.AlertDialog] | None = None
+#: 上一帧是否有对话框显示（仅用于记录「刚关闭」的时刻，供页面快捷键吞掉同一次按键）
+_dialog_open = False
 
 
 def _dialog_shell(
@@ -657,10 +660,38 @@ def _run_count_shell(ctx: AppContext) -> ui.AlertDialog:
     )
 
 
+def _rename_shell(ctx: AppContext) -> ui.AlertDialog:
+    """重命名：预填当前名称，回车 / 确定提交；校验不通过时提示并保持打开。"""
+    state = ctx.state
+    return _dialog_shell(
+        "重命名",
+        ui.Column(
+            tight=True,
+            spacing=SP["3"],
+            controls=[
+                _hint("输入新的文件名或文件夹名（含扩展名）；重命名后会立即刷新结果。"),
+                outline_field(
+                    value=state.rename_text,
+                    label="名称",
+                    autofocus=True,
+                    width=_FORM_WIDTH - SP["12"],
+                    on_change=lambda e: setattr(state, "rename_text", e.control.value),
+                    on_submit=lambda e: ctx.actions.confirm_rename(),
+                ),
+            ],
+        ),
+        [
+            _cancel(ctx),
+            _confirm("确定", lambda e: ctx.actions.confirm_rename()),
+        ],
+    )
+
+
 _BUILDERS = {
     DialogKind.BOOKMARK: _bookmark_shell,
     DialogKind.SIZE: _size_shell,
     DialogKind.RUN_COUNT: _run_count_shell,
+    DialogKind.RENAME: _rename_shell,
 }
 
 
@@ -673,8 +704,14 @@ def dialogs(ctx: AppContext) -> None:
     下会撑满并参与命中测试，把整张列表的点击全吞掉（结果行「点了没反应」的经典
     成因）。直接由根组件调用，钩子仍挂在根组件的 hook 序列上，顺序固定。
     """
-    global _mounted
+    global _mounted, _dialog_open
     kind = ctx.state.dialog
+    opened = kind is not None
+    if _dialog_open and not opened:
+        # 关闭的同一拍里，页面级 keyboard 事件可能紧跟着到达（同一个 Enter）：
+        # 记下时刻，让键盘层吞掉它（否则确认重命名后会接着把选中文件打开）
+        ctx.services.dialog_closed_at = time.monotonic()
+    _dialog_open = opened
     if kind is None:
         _mounted = None
         ui.use_dialog(None)

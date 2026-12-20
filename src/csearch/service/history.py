@@ -26,3 +26,6 @@ class HistoryService:
 
     async def set_count(self, path: str, count: int) -> None:
         await asyncio.to_thread(self._repo.set_count, path, count)
+
+    async def rename_path(self, old_path: str, new_path: str) -> None:
+        await asyncio.to_thread(self._repo.rename_path, old_path, new_path)

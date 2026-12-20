@@ -46,7 +46,7 @@ _ITEM_WIDTH = MENU_WIDTH - MENU_PANEL_PADDING * 2
 
 #: 不带组合符、但确实是「按键」的提示。其余不带 ``+`` 的提示（如"双击路径"）
 #: 是操作说明而不是按键，给它们套键帽反而会让人去找那个键，保持普通小字。
-_BARE_KEYS = frozenset({"Enter", "Delete", "Esc", "Tab", "F5"})
+_BARE_KEYS = frozenset({"Enter", "Delete", "Esc", "Tab", "F2", "F5"})
 
 
 def _hint(hint: str) -> ui.Control | None:
@@ -143,6 +143,16 @@ def _result_items(ctx: AppContext) -> list[ui.Control]:
         ),
         _separator(),
         _MenuItem(
+            "复制",
+            _action(ctx, lambda: asyncio.create_task(ctx.actions.copy_files())),
+            "Ctrl+C",
+        ),
+        _MenuItem(
+            "剪切",
+            _action(ctx, lambda: asyncio.create_task(ctx.actions.cut_files())),
+            "Ctrl+X",
+        ),
+        _MenuItem(
             "复制完整路径",
             _action(ctx, lambda: asyncio.create_task(ctx.actions.copy_paths())),
             "Ctrl+D",
@@ -151,9 +161,21 @@ def _result_items(ctx: AppContext) -> list[ui.Control]:
             "复制文件名",
             _action(ctx, lambda: asyncio.create_task(ctx.actions.copy_names())),
         ),
+        _separator(),
+        _MenuItem(
+            "重命名",
+            _action(ctx, lambda: ctx.actions.request_rename(index)),
+            "F2",
+        ),
         _MenuItem(
             "设置运行次数…",
             _action(ctx, lambda: ctx.actions.request_run_count(index)),
+        ),
+        _MenuItem(
+            "属性",
+            _action(
+                ctx, lambda: asyncio.create_task(ctx.actions.show_properties(index))
+            ),
         ),
         _separator(),
         _MenuItem(
