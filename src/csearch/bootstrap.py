@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from collections.abc import Callable
 from typing import Any
 
 import ui
@@ -172,7 +173,7 @@ def _configure_page(page: ui.Page, cfg: Any) -> None:
 
 # --------------------------------------------------------------------- 首帧占位
 @ui.component
-def _Splash():
+def _Splash() -> ui.Control:
     """预热期间的首帧：极轻量，只为让窗口立刻有内容可画。"""
     return ui.Container(
         expand=True,
@@ -200,13 +201,13 @@ def _Splash():
 
 
 @ui.component
-def _Root():
+def _Root() -> ui.Control:
     """根组件：预热未完成显示占位帧，完成后无缝切到真正的 App。"""
     ready, set_ready = ui.use_state(preload.done())
 
     if not ready:
 
-        def _watch():
+        def _watch() -> Callable[[], None]:
             async def _wait() -> None:
                 # 在后台线程等待，避免阻塞事件循环（预热本身也是线程里跑的）
                 await asyncio.to_thread(preload.wait)

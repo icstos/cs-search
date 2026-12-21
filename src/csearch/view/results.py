@@ -23,12 +23,13 @@ flet 的 ``Observable`` 通知是**对象级**的——``state`` 上任何字段
 2. **整树记忆化**（``Results`` 里的第二个 ``use_memo``）：把返回给上层的整棵树缓存住。
    ``Component.update`` 是以 ``{"_b": <根控件>}`` 形式做 diff 的，这是个**单子字段的
    dataclass 字段**——会命中 diff 里的同一性短路，于是与结果列表无关的状态变化
-   （hover 列分隔条、max_ext 之类）几乎是零开销。
+   （hover 列分隔条、滚动位置之类）几乎是零开销。
 """
 
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import ui
 
@@ -715,7 +716,7 @@ def _content_building_card(ctx: AppContext) -> ui.Control:
 
 # --------------------------------------------------------------------- 列表
 @ui.component
-def Results(ctx: AppContext):
+def Results(ctx: AppContext) -> ui.Control:
     state = ctx.state
     widths_key = _widths_key(state)
 
@@ -742,7 +743,7 @@ def Results(ctx: AppContext):
         ],
     )
 
-    def _on_scroll_event(e) -> None:
+    def _on_scroll_event(e: Any) -> None:
         ctx.search.on_scroll(
             pixels=float(e.pixels or 0),
             max_extent=float(e.max_scroll_extent or 0),

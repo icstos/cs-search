@@ -54,6 +54,9 @@ class Services:
     # ---- 跨组件一次性运行时标记 ----
     select_on_focus: bool = False  # 唤回窗口时全选搜索框内容
     wheel_acc: float = 0.0         # 滚轮绝对滚动累计值（on_scroll 持续同步）
+    #: 列表当前最大滚动范围（on_scroll 持续同步，滚轮 / 键盘跟随夹紧用）。
+    #: 放在非可观测容器上：滚动事件每帧一发，进 ``AppState`` 会让每一帧都通知全树重绘。
+    max_extent: float = 0.0
     #: 对话框刚关闭的时刻（time.monotonic）：键盘层据此吞掉同一次按键的页面事件，
     #: 防止「在重命名框里按 Enter 确认」的同时又把选中文件打开（按键穿透）
     dialog_closed_at: float = 0.0

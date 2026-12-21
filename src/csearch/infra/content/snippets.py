@@ -122,10 +122,34 @@ def find_matches(
 
     return tuple(
         MatchCard(
-            line=text.count("\n", 0, span[0]) + 1,
+            line=line,
             before=_before(text, span[0], radius),
             hit=_collapse(text[span[0] : span[1]]),
             after=_after(text, span[1], radius),
         )
-        for span in spans
+        for line, span in _with_lines(text, spans)
     )
+
+
+def _with_lines(text: str, spans: list[list]) -> Iterable[tuple[int, list]]:
+    """给每个命中 span 配上行号（按 span 顺序**递增**数换行，一趟扫完）。
+
+    旧写法每张卡片都 ``text.count("\\n", 0, span[0])``：200 张卡片 × 128KB 文本
+    等于反复重扫开头（O(命中数 × 文本长)）；这里只数上一处与当前处之间的换行，
+    总扫描长度 = 文本长度（O(文本长)）。
+
+    Args:
+        text: 正文。
+        spans: 已按起点升序的 ``[起点, 终点, 词条集]`` 列表。
+
+    Yields:
+        ``(行号, span)``：行号 1 起。
+    """
+    line = 1
+    scanned = 0
+    for span in spans:
+        start = span[0]
+        if start > scanned:
+            line += text.count("\n", scanned, start)
+            scanned = start
+        yield line, span

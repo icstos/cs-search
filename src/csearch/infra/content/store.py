@@ -35,8 +35,8 @@ import struct
 import sys
 from array import array
 
-from csearch.infra.content.index import FRN_SHIFT, TF_MASK, ContentIndex
-from csearch.infra.mftidx.codec import read_varint, write_varint
+from csearch.infra.content.index import FRN_SHIFT, ContentIndex
+from csearch.infra.mftidx.codec import common_prefix, write_varint
 
 MAGIC = b"CSCTX001"
 #: 文件格式版本：与内存结构 / 编码语义绑定，改了编码就 +1（旧文件自动作废重建）
@@ -48,19 +48,6 @@ TERMS_PER_BLOCK = 32
 
 _SEC_TERMS, _SEC_TIDX, _SEC_POST, _SEC_DOCS = 0, 1, 2, 3
 _SECTIONS = 11
-
-
-def _common_prefix(a: bytes, b: bytes) -> int:
-    """两个字节串的公共前缀长度（8 字节一段做 C 层比较，再逐字节收尾）。"""
-    limit = min(len(a), len(b))
-    lo = 0
-    step = 8
-    while lo + step <= limit and a[lo : lo + step] == b[lo : lo + step]:
-        lo += step
-    hi = min(limit, lo + step)
-    while lo < hi and a[lo] == b[lo]:
-        lo += 1
-    return lo
 
 
 def _array_from(data: bytes, code: str) -> array:
@@ -97,6 +84,7 @@ def save(path: str, index: ContentIndex) -> int:
         terms_blob = bytearray()
         tidx = array("I")
         post_blob = bytearray()
+        post_append = post_blob.append
         posting_count = 0
         prev = b""
         for i, term in enumerate(terms):
@@ -106,7 +94,7 @@ def save(path: str, index: ContentIndex) -> int:
                 shared = 0
                 prev = b""
             else:
-                shared = _common_prefix(prev, raw)
+                shared = common_prefix(prev, raw)
             write_varint(terms_blob, shared)
             write_varint(terms_blob, len(raw) - shared)
             terms_blob += raw[shared:]
@@ -117,9 +105,13 @@ def save(path: str, index: ContentIndex) -> int:
             last = 0
             for packed in arr:
                 frn = packed >> FRN_SHIFT
-                tf = packed & TF_MASK
-                # FRN 增量 << 4 | 词频（≤15）：一个倒排项就一个 varint
-                write_varint(post_blob, ((frn - last) << 4) | (tf & 0x0F))
+                # FRN 增量 << 4 | 词频（≤15）：一个倒排项就一个 varint。
+                # 增量很小时单字节（<0x80）走行内快路径，避免逐项函数调用。
+                value = ((frn - last) << 4) | (packed & 0x0F)
+                if value < 0x80:
+                    post_append(value)
+                else:
+                    write_varint(post_blob, value)
                 last = frn
             posting_count += len(arr)
         tidx.append(len(terms_blob))
@@ -223,14 +215,25 @@ def load(path: str, root: str) -> ContentIndex | None:
 def _decode_terms(blob: bytes, tidx: array, total: int) -> list[str]:
     """前置编码词表 → 词条列表（按原序，即字节序）。"""
     terms: list[str] = []
+    slow = _read_varint
     for blk in range(len(tidx) - 1):
         pos = tidx[blk]
         prev = b""
         for _ in range(TERMS_PER_BLOCK):
             if len(terms) >= total:
                 return terms
-            shared, pos = read_varint(blob, pos)
-            suffix_len, pos = read_varint(blob, pos)
+            head = blob[pos]
+            if head < 0x80:
+                shared = head
+                pos += 1
+            else:
+                shared, pos = slow(blob, pos)
+            head = blob[pos]
+            if head < 0x80:
+                suffix_len = head
+                pos += 1
+            else:
+                suffix_len, pos = slow(blob, pos)
             if pos + suffix_len > len(blob):
                 raise ValueError("词表区段被截断")
             raw = prev[:shared] + blob[pos : pos + suffix_len]
@@ -245,10 +248,11 @@ def _decode_docs(blob: bytes, total: int) -> dict[int, int]:
     docs: dict[int, int] = {}
     pos = 0
     frn = 0
+    slow = _read_varint
     for _ in range(total):
-        delta, pos = read_varint(blob, pos)
-        mtime_code, pos = read_varint(blob, pos)
-        size, pos = read_varint(blob, pos)
+        delta, pos = slow(blob, pos)
+        mtime_code, pos = slow(blob, pos)
+        size, pos = slow(blob, pos)
         frn += delta
         docs[frn] = (mtime_code << 40) | size
     return docs
@@ -260,18 +264,20 @@ def _decode_postings(blob: bytes, terms: list[str]) -> tuple[dict[str, array], i
     pos = 0
     total = 0
     size = len(blob)
+    slow = _read_varint
     for term in terms:
         if pos >= size:
             raise IndexError("倒排表区段被截断")
-        count, pos = _read_varint(blob, pos)
+        count, pos = slow(blob, pos)
         arr = array("Q")
+        append = arr.append
         last = 0
         for _ in range(count):
             if pos >= size:
                 raise IndexError("倒排表区段被截断")
-            value, pos = _read_varint(blob, pos)
+            value, pos = slow(blob, pos)
             last += value >> 4
-            arr.append((last << FRN_SHIFT) | (value & 0x0F))
+            append((last << FRN_SHIFT) | (value & 0x0F))
         total += count
         if arr:
             out[term] = arr

@@ -23,6 +23,7 @@ from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 
 from csearch.infra.mftidx import binfmt, winvol
 from csearch.infra.mftidx.codec import code_to_seconds, filetime_to_code
@@ -130,8 +131,15 @@ def _human_size(size: int) -> str:
     return human_size(size)
 
 
+@lru_cache(maxsize=8192)
 def _fmt_dt(code: int) -> tuple[datetime | None, str]:
-    """27 位日期码 → ``(datetime, 文本)``；未知时间返回 ``(None, "")``。"""
+    """27 位日期码 → ``(datetime, 文本)``；未知时间返回 ``(None, "")``。
+
+    按日期码缓存：一页 200 条 / 同步重查几千条里，大量条目落在同一分钟（解压 / 安装
+    / 批量写入的文件时间几乎相同），而 ``strftime`` 是单行格式化里最贵的一步
+    （5000 行实测 11ms）。日期码只能取到分钟，字符串永不因外部变化而失效，可以
+    直接缓存（上限 8192 条，超过只淘汰最旧）。
+    """
     seconds = code_to_seconds(code)
     if seconds <= 0:
         return None, ""
@@ -733,6 +741,20 @@ class IndexManager:
             raise EngineUnavailableError(self.status().message or "索引尚未就绪")
         now = time.time()
         window = offset + count
+        if len(volumes) == 1:
+            # 单卷（常见：只挂了一块 NTFS 盘）：无需跨卷合并，直接按页取槽位，
+            # 省掉每个候选重算 sort_key + 再排序（同步重查 5000 条时约 5ms）。
+            index = volumes[0].index
+            assert index is not None
+            hits = index.match(spec, now)
+            total = index.count if hits is None else len(hits)
+            if not total:
+                return SearchOutcome(rows=[], total=0)
+            slots = index.page(hits, sort_col, desc, offset, count)["slots"]
+            return SearchOutcome(
+                rows=[self._to_item(index, row) for row in index.rows(slots)],
+                total=total,
+            )
         total = 0
         candidates: list[tuple[object, int, int]] = []
         for ordinal, runtime in enumerate(volumes):

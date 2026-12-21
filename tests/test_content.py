@@ -23,6 +23,7 @@ import time
 import unittest
 from array import array
 from pathlib import Path
+from unittest import mock
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path and (_SRC / "csearch").exists():
@@ -358,11 +359,16 @@ class VolumeContentHelpersTests(unittest.TestCase):
 
 # ===================================================================== 引擎（假目录 + 真临时文件）
 class FakeCatalog:
-    """只实现内容引擎用到的两个方法：``content_volumes`` / ``subscribe_changes``。"""
+    """只实现内容引擎用到的接口：``content_volumes`` / ``subscribe_changes`` / ``generation``。
+
+    ``generation`` 是文件名索引的内容版本号（真实引擎每应用一批 USN 变更 +1）：
+    内容搜索缓存把它算进键，用来捕获「只改名 / 改路径、内容未变」的失效。
+    """
 
     def __init__(self, handle: VolumeHandle) -> None:
         self._handle = handle
         self.listeners: list = []
+        self.generation = 0
 
     def content_volumes(self) -> list[VolumeHandle]:
         return [self._handle]
@@ -551,6 +557,30 @@ class ContentEngineTests(unittest.TestCase):
         self.assertEqual(status.docs, 1)
         self.assertEqual(self._search("outside").total, 1)
         self.assertEqual(self._search("内容搜索").total, 0)  # 旧范围内的文档已随范围变更摘除
+
+    # ------------------------------------------------------------------ 分页缓存
+    def test_search_reuses_cached_hits_and_invalidates(self) -> None:
+        """同一条件翻页 / 换排序列只求一次倒排；索引代次变 → 缓存自然失效。"""
+        calls = 0
+        original = ContentIndex.match
+
+        def counting(index_self: ContentIndex, groups: list[list[str]]):
+            nonlocal calls
+            calls += 1
+            return original(index_self, groups)
+
+        spec = QuerySpec(keyword="python", scope="content")
+        with mock.patch.object(ContentIndex, "match", counting):
+            first = self.engine.search(spec, "rel", True, 0, 1)
+            second = self.engine.search(spec, "rel", True, 1, 1)
+            by_name = self.engine.search(spec, "name", False, 0, 50)
+            self.assertEqual(calls, 1)  # 翻页、换排序列都命中缓存
+            self.assertEqual(first.total, 3)
+            self.assertEqual(second.total, 3)
+            self.assertEqual([r.name for r in by_name.rows], ["a.txt", "b.md", "c.log"])
+            self.catalog.generation += 1  # 文件名索引代次变（如改名 / 路径变化）
+            self.engine.search(spec, "rel", True, 0, 1)
+            self.assertEqual(calls, 2)
 
 
 if __name__ == "__main__":

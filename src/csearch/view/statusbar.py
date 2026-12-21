@@ -125,7 +125,7 @@ def _theme_button(ctx: AppContext) -> ui.Control:
 
 
 @ui.component
-def StatusBar(ctx: AppContext):
+def StatusBar(ctx: AppContext) -> ui.Control:
     state = ctx.state
     # 状态栏只由这几段派生值决定外观：直接以它们为依赖做整树记忆化，
     # 免去「任何 state 字段变化都重建一遍状态栏」的固定开销。

@@ -117,6 +117,17 @@ class ContentIndexEngine:
         self._last_save = time.monotonic()
         #: 最近一次整卷对齐的耗时（毫秒）——构建统计之一
         self._last_align_ms = 0.0
+        #: 内容搜索缓存（改前先读）：翻页 / 滚动加载 / 切换排序列都拿同一个条件重查，
+        #: 没有缓存的话每加载一页都要把倒排求交 + 过滤 + 排序整轮重做（大索引时
+        #: 几十到上百毫秒）。键里带内容代次 + 文件名索引代次 + 当日日期，任何
+        #: 改动（新增 / 修改 / 删除 / 改名 / 路径变化）都会使缓存自然失效。
+        #: ``_hit_cache``：条件 → 未排序的全量命中；``_sorted_cache``：条件+排序 → 全序。
+        self._hit_cache: dict[
+            tuple, list[tuple[VolumeHandle, int, int, int]]
+        ] = {}
+        self._sorted_cache: dict[
+            tuple, list[tuple[VolumeHandle, int, int, int]]
+        ] = {}
         # 状态（对外只读快照；任何字段变化整体替换，便于界面值比较）
         self._building = False
         self._progress = -1.0
@@ -340,7 +351,7 @@ class ContentIndexEngine:
                 self._indexes[handle.root] = ContentIndex(handle.root, handle.index.serial)
                 self._sizes[handle.root] = 0
                 self._reconciled.discard(handle.root)
-                self._dirty.add(handle.root)
+            self._mark_dirty(handle.root)
             path = self._index_path(handle.root, handle.index.serial)
             try:
                 if os.path.exists(path):
@@ -527,60 +538,65 @@ class ContentIndexEngine:
         if not groups and not spec.path:
             return SearchOutcome(rows=[], total=0)
 
-        with self._lock:
-            indexes = dict(self._indexes)
-        volumes = {handle.root: handle for handle in self._selector.volumes()}
         now = time.time()
-        hits: list[tuple[VolumeHandle, int, int, int]] = []  # (卷, 槽位, 命中词数, 词频合计)
-        for root in sorted(indexes):
-            handle = volumes.get(root)
-            if handle is None:
-                continue
-            if groups:
-                matched = indexes[root].match(groups)
-            else:
-                # 只写了前置路径（没有关键词）：列出该目录子树下已索引的全部文档
-                matched = {frn: (0, 0) for frn in indexes[root].doc_frns()}
-            if not matched:
-                continue
-            slots = array("I")
-            score: dict[int, tuple[int, int]] = {}
-            for frn, pair in matched.items():
-                slot = handle.index.lookup_slot(frn)  # FRN → 槽位：文档 ID 回流文件名索引
-                if slot is None:
-                    continue
-                slots.append(slot)
-                score[slot] = pair
-            if not slots:
-                continue
-            # 与文件名搜索共用同一套结构化过滤（分类 / 时间 / 大小 / 排除文件夹 / 路径限定）
-            for slot in handle.index.filter_slots(slots, spec, now):
-                matched_count, tf_sum = score[slot]
-                hits.append((handle, slot, matched_count, tf_sum))
+        # 缓存键：条件 + 内容代次 + 文件名索引代次 + 当日日期（仅时间筛选时）；
+        # 任一变化 → 缓存自然失效（无需手动清理）。
+        base_key = (
+            spec.keyword,
+            spec.category,
+            spec.time_range,
+            spec.size_range,
+            spec.exclude,
+            spec.path,
+            self._generation,
+            self._catalog.generation,
+            time.strftime("%Y-%m-%d") if spec.time_range != "any" else "",
+        )
+        with self._lock:
+            hits = self._hit_cache.get(base_key)
+        if hits is None:
+            hits = self._collect_hits(groups, spec, now)
+            with self._lock:
+                self._hit_cache.clear()
+                self._sorted_cache.clear()
+                self._hit_cache[base_key] = hits
         total = len(hits)
         if not total:
             return SearchOutcome(rows=[], total=0)
 
         # 排序：先按相关度（命中词数优先、词频次之）；指定列时以该列为主键、
-        # 稳定排序保住同列值的相关度顺序。
-        hits.sort(key=lambda hit: (-hit[2], -hit[3]))
-        if sort_col != "rel":
-            hits.sort(
-                key=lambda hit: hit[0].index.sort_key(sort_col, hit[1]), reverse=desc
-            )
-        elif not desc:
-            hits.reverse()
+        # 稳定排序保住同列值的相关度顺序。全序结果按（条件, 排序列, 方向）缓存 ——
+        # 翻页只做一次切片（几百条数组复制，微秒级）。
+        order_key = (base_key, sort_col, desc)
+        with self._lock:
+            ordered = self._sorted_cache.get(order_key)
+        if ordered is None:
+            ordered = sorted(hits, key=lambda hit: (-hit[2], -hit[3]))
+            if sort_col != "rel":
+                ordered.sort(
+                    key=lambda hit: hit[0].index.sort_key(sort_col, hit[1]),
+                    reverse=desc,
+                )
+            elif not desc:
+                ordered.reverse()
+            with self._lock:
+                if len(self._sorted_cache) >= 8:
+                    self._sorted_cache.clear()
+                self._sorted_cache[order_key] = ordered
 
-        page = hits[offset : offset + count]
+        page = ordered[offset : offset + count]
         if not page:
             return SearchOutcome(rows=[], total=total)
 
-        grouped: dict[str, list[int]] = {}
+        grouped: dict[str, tuple[VolumeHandle, list[int]]] = {}
         for handle, slot, _matched, _tf in page:
-            grouped.setdefault(handle.root, []).append(slot)
+            entry = grouped.get(handle.root)
+            if entry is None:
+                grouped[handle.root] = (handle, [slot])
+            else:
+                entry[1].append(slot)
         items: dict[tuple[str, int], ResultItem] = {}
-        for root, slot_list in grouped.items():
-            handle = volumes[root]
+        for root, (handle, slot_list) in grouped.items():
             slots = array("I", slot_list)
             rows = handle.index.rows(slots)
             for slot, row in zip(slot_list, rows):
@@ -607,3 +623,47 @@ class ContentIndexEngine:
         if loaded is None:
             return ()
         return find_matches(loaded[0], terms)
+
+    def _collect_hits(
+        self, groups: list[list[str]], spec: QuerySpec, now: float
+    ) -> list[tuple[VolumeHandle, int, int, int]]:
+        """跑一次完整的内容检索：倒排求值 → FRN 回查槽位 → 结构化过滤。
+
+        Args:
+            groups: :func:`tokenizer.parse_query` 的词组（组内 AND、组间 OR）。
+            spec: 查询条件（结构化过滤也来自这里）。
+            now: 当前时间戳（时间范围过滤的基准）。
+
+        Returns:
+            ``[(卷句柄, 槽位, 命中词数, 词频合计), ...]``（未排序）。
+        """
+        with self._lock:
+            indexes = dict(self._indexes)
+        volumes = {handle.root: handle for handle in self._selector.volumes()}
+        hits: list[tuple[VolumeHandle, int, int, int]] = []
+        for root in sorted(indexes):
+            handle = volumes.get(root)
+            if handle is None:
+                continue
+            if groups:
+                matched = indexes[root].match(groups)
+            else:
+                # 只写了前置路径（没有关键词）：列出该目录子树下已索引的全部文档
+                matched = {frn: (0, 0) for frn in indexes[root].doc_frns()}
+            if not matched:
+                continue
+            slots = array("I")
+            score: dict[int, tuple[int, int]] = {}
+            for frn, pair in matched.items():
+                slot = handle.index.lookup_slot(frn)  # FRN → 槽位：文档 ID 回流文件名索引
+                if slot is None:
+                    continue
+                slots.append(slot)
+                score[slot] = pair
+            if not slots:
+                continue
+            # 与文件名搜索共用同一套结构化过滤（分类 / 时间 / 大小 / 排除文件夹 / 路径限定）
+            for slot in handle.index.filter_slots(slots, spec, now):
+                matched_count, tf_sum = score[slot]
+                hits.append((handle, slot, matched_count, tf_sum))
+        return hits

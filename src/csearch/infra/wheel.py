@@ -22,6 +22,7 @@ import ctypes
 import ctypes.wintypes as wt
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from csearch.models.constants import APP_TITLE
 
@@ -154,7 +155,7 @@ class LowLevelWheelBridge:
                 pass
         return ctypes.windll.user32.CallNextHookEx(self._hook, n_code, wparam, lparam)
 
-    def _main_hwnd(self, user32) -> int:
+    def _main_hwnd(self, user32: Any) -> int:
         """主窗口句柄（缓存）：窗口重建导致缓存失效时才按标题重查。"""
         hwnd = self._hwnd
         if hwnd and user32.IsWindow(hwnd):
@@ -163,7 +164,7 @@ class LowLevelWheelBridge:
         return self._hwnd
 
     @staticmethod
-    def _foreground_is_ours(user32, hwnd: int) -> bool:
+    def _foreground_is_ours(user32: Any, hwnd: int) -> bool:
         """前台窗口是否属于本程序（取顶层根窗口再比较，覆盖下拉/对话框等子窗口）。"""
         fg = user32.GetForegroundWindow()
         if not fg:

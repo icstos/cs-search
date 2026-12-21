@@ -119,7 +119,7 @@ def _default_icon_path() -> str | None:
     return path if os.path.isfile(path) else None
 
 
-def _make_placeholder_icon(size: int = 64):
+def _make_placeholder_icon(size: int = 64) -> Any:
     """生成占位图标（透明底 + 对角圆点），保证无图标文件时托盘仍可用。"""
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -131,7 +131,7 @@ def _make_placeholder_icon(size: int = 64):
     return img
 
 
-def _load_icon(icon_path: str | None):
+def _load_icon(icon_path: str | None) -> Any:
     """加载托盘图标（PIL.Image）；失败返回占位图，绝不抛异常。"""
     if Image is None:
         return None
@@ -269,7 +269,7 @@ class PystrayTray:
             pass
 
     # ------------------------------------------------------------ 内部实现
-    def _build_menu(self):
+    def _build_menu(self) -> Any:
         """构造右键菜单：隐藏的 default 项承接左键单击（切换窗口），其余为常规项。"""
         return Menu(
             MenuItem("", lambda icon, item: self._fire(self._on_toggle),

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from csearch.models.constants import CONTENT_MAX_TERM_LEN, CONTENT_TF_MAX
 
@@ -75,7 +76,7 @@ ZH_STOPWORDS: frozenset[str] = frozenset({
 _JIEBA_STATE: list[object] = []  # [已尝试?, 模块或 None]
 
 
-def _jieba():
+def _jieba() -> Any:
     """返回 jieba 模块（装了才有）；结果缓存，未安装只尝试一次。"""
     if not _JIEBA_STATE:
         try:

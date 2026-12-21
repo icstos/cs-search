@@ -22,6 +22,7 @@ import os
 import struct
 import time
 from collections.abc import Sequence
+from typing import Any
 
 CF_HDROP = 15
 GMEM_MOVEABLE = 0x0002
@@ -51,7 +52,7 @@ def build_drop_effect(cut: bool) -> bytes:
     return struct.pack("<I", DROPEFFECT_MOVE if cut else DROPEFFECT_COPY)
 
 
-def _apis():
+def _apis() -> tuple[Any, Any]:
     """懒加载带完整原型的 user32 / kernel32（句柄一律 c_void_p，防 64 位截断）。"""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -82,7 +83,7 @@ def _apis():
     return user32, kernel32
 
 
-def _owner_window(user32, title: str) -> int:
+def _owner_window(user32: Any, title: str) -> int:
     """剪贴板所有者窗口：优先按标题找主窗口；找不到就建一个隐藏窗口（进程内缓存）。"""
     global _owner_hwnd
     if _owner_hwnd and ctypes.windll.user32.IsWindow(_owner_hwnd):
@@ -100,7 +101,7 @@ def _owner_window(user32, title: str) -> int:
     return _owner_hwnd
 
 
-def _set_block(user32, kernel32, fmt: int, data: bytes) -> bool:
+def _set_block(user32: Any, kernel32: Any, fmt: int, data: bytes) -> bool:
     """GlobalAlloc → 拷入字节 → SetClipboardData（成功后内存归系统所有）。"""
     handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, max(1, len(data)))
     if not handle:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import time
+from typing import Any
 
 from csearch.models.constants import APP_TITLE
 
@@ -26,11 +27,11 @@ _FOREGROUND_INTERVAL = 0.05
 _WND_ENUM_PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
 
-def _user32():
+def _user32() -> Any:
     return ctypes.windll.user32
 
 
-def _activate_hwnd(user32, hwnd: int, *, restore: bool = False) -> None:
+def _activate_hwnd(user32: Any, hwnd: int, *, restore: bool = False) -> None:
     """把窗口带到前台：先模拟 Alt 键打破 Windows 前台锁定，最小化可先还原。"""
     user32.keybd_event(_VK_MENU, 0, 0, 0)  # Alt down
     user32.keybd_event(_VK_MENU, 0, 2, 0)  # Alt up
@@ -122,7 +123,7 @@ class Win32Screen:
             user32 = _user32()
 
             @_WND_ENUM_PROC
-            def _enum(hwnd, _lparam):
+            def _enum(hwnd: Any, _lparam: Any) -> bool:
                 if user32.IsWindowVisible(hwnd):
                     found.append((int(hwnd), bool(user32.IsIconic(hwnd))))
                 return True
@@ -173,7 +174,7 @@ class Win32Screen:
             user32 = _user32()
 
             @_MONITOR_ENUM_PROC
-            def _enum(_hmon, _hdc, lprect, _lparam):
+            def _enum(_hmon: Any, _hdc: Any, lprect: Any, _lparam: Any) -> bool:
                 info = _MonitorInfo()
                 info.cbSize = ctypes.sizeof(_MonitorInfo)
                 if user32.GetMonitorInfoW(_hmon, ctypes.byref(info)):

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
+from typing import Any
 
 import ui
 
@@ -102,7 +104,7 @@ def _cancel(ctx: AppContext) -> ui.Control:
     return ui.TextButton("取消", on_click=lambda e: _close(ctx))
 
 
-def _confirm(label: str, on_click) -> ui.Control:
+def _confirm(label: str, on_click: Callable[[Any], None]) -> ui.Control:
     return ui.FilledButton(label, icon=ui.Icons.CHECK, on_click=on_click)
 
 
@@ -196,7 +198,12 @@ def _settings_pane(ctx: AppContext) -> ui.Control:
 
 
 def _switch_row(
-    title: str, desc: str, value: bool, on_toggle, *, disabled: bool = False
+    title: str,
+    desc: str,
+    value: bool,
+    on_toggle: Callable[[bool], None],
+    *,
+    disabled: bool = False,
 ) -> ui.Control:
     """设置行：左边标签 + 说明，右边开关（开关即改即生效，没有「保存」）。"""
     return ui.Row(
@@ -273,7 +280,7 @@ def _general_pane(ctx: AppContext) -> ui.Control:
     )
 
 
-def _picked_value(e) -> str:
+def _picked_value(e: Any) -> str:
     """取分段控件的选中值：``e.data``（列表）优先，读不到再退回控件的 ``selected``。"""
     data = e.data
     if isinstance(data, (list, tuple, set, frozenset)) and data:
@@ -316,7 +323,7 @@ def _appearance_pane(ctx: AppContext) -> ui.Control:
 
 
 def _folder_row(
-    folder: str, remove_tooltip: str, on_remove
+    folder: str, remove_tooltip: str, on_remove: Callable[[], None]
 ) -> ui.Control:
     """文件夹列表的一行：图标 + 路径（超长省略，悬停看全文）+ 移除按钮。
 
@@ -477,7 +484,7 @@ def _content_pane(ctx: AppContext) -> ui.Control:
             content=_hint("尚未设置内容搜索文件夹，点下方「添加文件夹」选择目录。"),
         )
 
-    def _apply(e=None) -> None:
+    def _apply(e: Any = None) -> None:
         ctx.settings.apply_content_options()
 
     max_mb_field = outline_field(

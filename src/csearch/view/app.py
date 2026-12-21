@@ -66,7 +66,7 @@ def _subscribe_ui_state(ctx: AppContext) -> None:
 
 
 @ui.component
-def App():
+def App() -> ui.Control:
     ctx, _ = ui.use_state(lambda: AppContext.build())
     _subscribe_ui_state(ctx)
     set_current(ctx)  # 供页面级事件（键盘 / 窗口）在组件树之外回调
@@ -79,13 +79,13 @@ def App():
 
     tasks: dict[str, asyncio.Task] = {}
 
-    def _setup():
+    def _setup() -> None:
         tasks["init"] = asyncio.create_task(ctx.session.init())
         tasks["bridge"] = asyncio.create_task(ctx.session.bridge_loop())
         # 外部文件变更的实时同步常驻任务（窗口可见时才探测，隐藏时自动让位）
         tasks["sync"] = asyncio.create_task(ctx.search.sync_loop())
 
-    def _cleanup():
+    def _cleanup() -> None:
         for task in tasks.values():
             task.cancel()
 

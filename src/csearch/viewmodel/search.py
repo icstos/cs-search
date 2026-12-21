@@ -79,6 +79,13 @@ class SearchViewModel:
         self._s = ctx.services
         self.state = ctx.state
         self._debounce_task: asyncio.Task[None] | None = None
+        #: 底部自动加载下一页的唯一在途任务（滚动事件连发时不重复建任务）
+        self._load_task: asyncio.Task[None] | None = None
+        #: 内容模式每项顶部像素偏移的前缀和缓存（按引用身份校验）
+        self._offset_rows: list[ResultItem] | None = None
+        self._offset_expanded: set[str] | None = None
+        self._offset_columns: int = 0
+        self._offsets: list[float] = [0.0]
 
     # ------------------------------------------------------------------ 防抖
     def cancel_pending_debounce(self) -> None:
@@ -160,7 +167,7 @@ class SearchViewModel:
         self.state.applied_gen = self._s.search.generation
         self.state.applied_cgen = self.state.content.generation
         self._s.wheel_acc = 0.0
-        self.state.max_ext = 0.0
+        self._s.max_extent = 0.0
 
     # ------------------------------------------------------------------ 搜索主流程
     def current_spec(self) -> QuerySpec:
@@ -267,7 +274,7 @@ class SearchViewModel:
         self.state.applied_gen = gen
         self.state.applied_cgen = self.state.content.generation
         self._s.wheel_acc = 0.0
-        self.state.max_ext = 0.0  # 新结果集回到顶部
+        self._s.max_extent = 0.0  # 新结果集回到顶部
 
         # 空结果集必须显式清空：下面的分片循环在 len(rows) == 0 时一次都不执行，
         # 若不清空 state.results 会保留上一次的结果，界面残留旧行且看不到「无匹配结果」。
@@ -384,7 +391,7 @@ class SearchViewModel:
         """把外部变更**原地**落到状态上（这是「实时且不打扰」的关键，改前先读）。
 
         为什么不能直接调 ``run_search``：那会把已加载的多页结果塌回一页、把列表滚回
-        顶部（``max_ext = 0``）、并重建全部行控件（实测约 0.9ms/行，200 行 ≈ 180ms）。
+        顶部（``max_extent = 0``）、并重建全部行控件（实测约 0.9ms/行，200 行 ≈ 180ms）。
         外部变化是「随时发生、用户没有主动动作」，必须是补丁而不是重来：
 
         - 内容一致的行**复用同一个 ResultItem 对象**——行控件缓存的键含 ``id(item)``
@@ -393,7 +400,7 @@ class SearchViewModel:
           状态栏自己会更新，列表零开销；
         - 选中与锚点按**完整路径**迁移：插入/删除会让行号整体偏移，按行号迁移会把
           选中落到别的文件上（外部删掉的选中项则自然从集合里消失）；
-        - 不触碰 ``max_ext`` / ``wheel_acc``：列表滚动位置保持不动。
+        - 不触碰 ``max_extent`` / ``wheel_acc``：列表滚动位置保持不动。
         """
         merged: list[ResultItem] = []
         rows_changed = len(outcome.rows) != len(old)
@@ -494,13 +501,13 @@ class SearchViewModel:
             if row is not None:
                 # 把选中行滚到视口中部附近，并夹紧到最大范围避免越界回弹
                 offset = max(0.0, self.row_offset(row) - 90)
-                if self.state.max_ext > 0:
-                    offset = min(offset, self.state.max_ext)
+                if self._s.max_extent > 0:
+                    offset = min(offset, self._s.max_extent)
                 await target.scroll_to(offset)
             elif delta:
                 acc = max(0.0, self._s.wheel_acc + delta)  # 负 offset 会被解释为距末尾
-                if self.state.max_ext > 0:
-                    acc = min(acc, self.state.max_ext)
+                if self._s.max_extent > 0:
+                    acc = min(acc, self._s.max_extent)
                 self._s.wheel_acc = acc
                 await target.scroll_to(acc)
         except Exception:  # noqa: BLE001
@@ -511,31 +518,55 @@ class SearchViewModel:
 
         文件名模式每行定高（``row * ROW_HEIGHT``）；内容模式每项下方还有命中卡片
         网格，高度随卡片数与展开状态变 —— 用与视图同一套纯函数
-        （``content_item_height``）累加，两边永远对得上。
+        （``content_item_height``）累加，两边永远对得上；结果按输入身份缓存，
+        键盘上下移动时是 O(1) 查表。
         """
         if self.state.scope != "content":
             return float(row * ROW_HEIGHT)
+        offsets = self._content_offsets()
+        if row < 0:
+            return 0.0
+        return offsets[row] if row < len(offsets) else offsets[-1]
+
+    def _content_offsets(self) -> list[float]:
+        """内容模式每项顶部偏移的前缀和（结果集 / 展开集合 / 卡片列数变了才重算）。"""
+        rows = self.state.results
         expanded = self.state.expanded_matches
         columns = self.state.card_columns
-        offset = 0
-        for item in self.state.results[:row]:
-            offset += content_item_height(
+        if (
+            rows is self._offset_rows
+            and expanded is self._offset_expanded
+            and columns == self._offset_columns
+        ):
+            return self._offsets
+        offsets: list[float] = [0.0]
+        total = 0.0
+        for item in rows:
+            total += content_item_height(
                 len(item.matches), item.full_path in expanded, columns
             )
-        return float(offset)
+            offsets.append(total)
+        self._offset_rows = rows
+        self._offset_expanded = expanded
+        self._offset_columns = columns
+        self._offsets = offsets
+        return offsets
 
     def on_scroll(self, pixels: float, max_extent: float, viewport: float) -> None:
         """列表滚动回调（view 提取滚轮参数后调用）。"""
-        # 持续同步真实滚动位置，滚轮桥据此做绝对偏移
+        # 持续同步真实滚动位置（非可观测容器：滚动事件不能触发全树状态通知）
         self._s.wheel_acc = pixels
-        self.state.max_ext = max_extent
-        # 接近底部自动加载下一页（硬边界处不再触发，避免越界弹动）
+        self._s.max_extent = max_extent
+        # 接近底部自动加载下一页（硬边界处不再触发，避免越界弹动）；
+        # 在途任务只允许一个，滚动连发时不会堆出一串重复的加载协程。
         if (
             max_extent > 0
             and not self.no_more_to_load()
             and pixels + viewport >= max_extent - 120
         ):
-            asyncio.create_task(self.load_more())
+            task = self._load_task
+            if task is None or task.done():
+                self._load_task = asyncio.create_task(self.load_more())
 
     # ------------------------------------------------------------------ 回车两步走
     async def submit(self) -> None:

@@ -36,7 +36,7 @@ from array import array
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from csearch.infra.mftidx.codec import read_varint, write_varint
+from csearch.infra.mftidx.codec import common_prefix, read_varint, write_varint
 
 MAGIC = b"CSIDX001"
 #: 索引格式版本。**2**：条目语义从「一条 MFT 记录一条条目」改成「一个 $FILE_NAME 一条
@@ -75,27 +75,6 @@ class IndexPayload:
 
 
 # --------------------------------------------------------------------- 名字编解码
-def _common_prefix(a: bytes, b: bytes) -> int:
-    """返回两个字节串的公共前缀长度（8 字节一段做 C 层比较，再逐字节收尾）。
-
-    Args:
-        a: 前一个名字。
-        b: 当前名字。
-
-    Returns:
-        公共前缀的字节数（0 ≤ 结果 ≤ min(len(a), len(b))）。
-    """
-    limit = min(len(a), len(b))
-    lo = 0
-    step = 8
-    while lo + step <= limit and a[lo : lo + step] == b[lo : lo + step]:
-        lo += step
-    hi = min(limit, lo + step)
-    while lo < hi and a[lo] == b[lo]:
-        lo += 1
-    return lo
-
-
 def encode_names(names: list[bytes]) -> tuple[bytes, array]:
     """把**已排序**的名字列表前置编码成名字区段 + 块索引。
 
@@ -108,6 +87,8 @@ def encode_names(names: list[bytes]) -> tuple[bytes, array]:
     """
     out = bytearray()
     blocks = array("I")
+    append = out.append
+    extend = out.extend
     prev = b""
     for i, name in enumerate(names):
         if i % NAMES_PER_BLOCK == 0:
@@ -115,10 +96,27 @@ def encode_names(names: list[bytes]) -> tuple[bytes, array]:
             prev = b""
             shared = 0
         else:
-            shared = _common_prefix(prev, name)
-        write_varint(out, shared)
-        write_varint(out, len(name) - shared)
-        out += name[shared:]
+            shared = common_prefix(prev, name)
+        # 行内单字节快路径：名字长度与共享前缀几乎恒 <128（共享前缀必 <128，否则
+        # 走慢路）；值编码本身仍是标准 LEB128，与 write_varint 结果逐字节一致。
+        if shared < 0x80:
+            append(shared)
+        else:
+            value = shared
+            while value >= 0x80:
+                append((value & 0x7F) | 0x80)
+                value >>= 7
+            append(value)
+        suffix = len(name) - shared
+        if suffix < 0x80:
+            append(suffix)
+        else:
+            value = suffix
+            while value >= 0x80:
+                append((value & 0x7F) | 0x80)
+                value >>= 7
+            append(value)
+        extend(name[shared:])
         prev = name
     blocks.append(len(out))
     if sys.byteorder != "little":
@@ -143,14 +141,27 @@ def iter_names(payload: IndexPayload) -> Iterator[bytes]:
     total = payload.entry_count
     idx = 0
     nblocks = len(blocks) - 1
+    slow_varint = read_varint
     for blk in range(nblocks):
         pos = blocks[blk]
         prev = b""
-        for k in range(NAMES_PER_BLOCK):
+        for _ in range(NAMES_PER_BLOCK):
             if idx >= total:
                 return
-            shared, pos = read_varint(blob, pos)
-            suffix_len, pos = read_varint(blob, pos)
+            # 行内单字节快路径（共享前缀 / 后缀长几乎恒 <128）：60 万名字里
+            # 120 万次 varint 解码从「函数调用」降为「一次下标 + 比较」。
+            head = blob[pos]
+            if head < 0x80:
+                shared = head
+                pos += 1
+            else:
+                shared, pos = slow_varint(blob, pos)
+            head = blob[pos]
+            if head < 0x80:
+                suffix_len = head
+                pos += 1
+            else:
+                suffix_len, pos = slow_varint(blob, pos)
             name = prev[:shared] + blob[pos : pos + suffix_len]
             pos += suffix_len
             prev = name

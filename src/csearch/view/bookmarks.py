@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import ui
 
 from csearch.models.constants import CATEGORIES, SIZE_RANGES, TIME_RANGES
@@ -47,10 +49,10 @@ def _summary(bookmark: Bookmark) -> str:
 
 
 @ui.component
-def _bookmark_card(ctx: AppContext, bookmark: Bookmark):
+def _bookmark_card(ctx: AppContext, bookmark: Bookmark) -> ui.Control:
     hovered, set_hovered = ui.use_state(False)
 
-    def _open_menu(e) -> None:
+    def _open_menu(e: Any) -> None:
         ctx.menu.open_bookmark(bookmark, *pointer_position(e))
 
     return ui.GestureDetector(
@@ -111,7 +113,7 @@ def _bookmark_card(ctx: AppContext, bookmark: Bookmark):
 
 
 @ui.component
-def BookmarksPanel(ctx: AppContext):
+def BookmarksPanel(ctx: AppContext) -> ui.Control:
     bookmarks = ctx.state.bookmarks
     if not bookmarks:
         # 空态交给 cs-ui 的 empty_block：图标底座 / 主文 / 下一步提示三段结构与

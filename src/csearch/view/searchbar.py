@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from typing import Any
 
 import ui
 
@@ -138,7 +140,9 @@ def _dropdown(
     )
 
 
-def _icon_action(icon: str, tooltip: str, on_click) -> ui.Control:
+def _icon_action(
+    icon: str, tooltip: str, on_click: Callable[[Any], None]
+) -> ui.Control:
     return ui.IconButton(
         icon=icon,
         icon_size=ICON["lg"],
@@ -209,7 +213,7 @@ def _search_field(ctx: AppContext, text: str) -> ui.TextField:
 
 
 @ui.component
-def SearchBar(ctx: AppContext):
+def SearchBar(ctx: AppContext) -> ui.Control:
     state = ctx.state
     # 已消费到的程序化写入序号（ref 的读写不触发重绘）
     seen = ui.use_ref(lambda: state.query_set_seq)

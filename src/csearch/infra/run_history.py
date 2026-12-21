@@ -63,7 +63,40 @@ def _db() -> Any:
 
 
 class SqliteRunHistory:
-    """RunHistory 端口的 SQLite 实现。"""
+    """RunHistory 端口的 SQLite 实现（带进程内计数缓存）。
+
+    为什么缓存整张表的计数（改前先读）：搜索结果每加载一页 / 每次同步重查都
+    要把当前已加载的 200~5000 条路径回填运行次数。逐次开 SQLAlchemy Session +
+    拼 ``IN`` 查询实测 5000 条 10ms（占一次同步重查的三分之一）；运行次数表很小
+    （只记被打开过的文件），整表读入内存后每次回填只是一轮字典查询，写操作
+    同步维护缓存，不会读到陈旧值。
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[str, int] | None = None
+        self._counts_lock = threading.Lock()
+
+    def _load_counts(self) -> dict[str, int]:
+        """整表读入计数缓存（惰性；读取失败返回空表但不缓存失败，下次重试）。"""
+        cache = self._counts
+        if cache is not None:
+            return cache
+        with self._counts_lock:
+            if self._counts is not None:
+                return self._counts
+            try:
+                from sqlalchemy import select
+                from sqlmodel import Session
+
+                model = _model()
+                stmt = select(model.path, model.run_count)
+                with Session(_db()) as session:
+                    rows = session.exec(stmt).all()
+                cache = {path: count for path, count in rows}
+            except Exception:  # noqa: BLE001
+                return {}
+            self._counts = cache
+            return cache
 
     def init_db(self) -> None:
         """建表（幂等）。"""
@@ -76,22 +109,11 @@ class SqliteRunHistory:
             pass
 
     def get_counts(self, paths: Iterable[str]) -> dict[str, int]:
-        """批量查询运行次数：{path: run_count}。"""
-        paths = [p for p in paths if p]
-        if not paths:
+        """批量查询运行次数：{path: run_count}（命中缓存时零数据库往返）。"""
+        cache = self._load_counts()
+        if not cache:
             return {}
-        try:
-            from sqlalchemy import select
-            from sqlmodel import Session
-
-            model = _model()
-            # 显式列选择：exec(select(Model.col, ...)) 返回行元组，取列更稳
-            stmt = select(model.path, model.run_count).where(model.path.in_(paths))
-            with Session(_db()) as session:
-                rows = session.exec(stmt).all()
-            return {path: count for path, count in rows}
-        except Exception:  # noqa: BLE001
-            return {}
+        return {path: cache[path] for path in paths if path and path in cache}
 
     def increment(self, paths: Iterable[str]) -> None:
         """打开文件后递增运行次数（upsert，last_run 更新为当前时间）。"""
@@ -114,6 +136,10 @@ class SqliteRunHistory:
                         row.run_count += 1
                         row.last_run = now
                 session.commit()
+            if self._counts is not None:
+                with self._counts_lock:
+                    for path in paths:
+                        self._counts[path] = self._counts.get(path, 0) + 1
         except Exception:  # noqa: BLE001
             pass
 
@@ -134,6 +160,9 @@ class SqliteRunHistory:
                     row.run_count = count
                     row.last_run = now
                 session.commit()
+            if self._counts is not None:
+                with self._counts_lock:
+                    self._counts[path] = count
         except Exception:  # noqa: BLE001
             pass
 
@@ -160,5 +189,9 @@ class SqliteRunHistory:
                 conn.execute(
                     update(table).where(table.c.path == old_path).values(path=new_path)
                 )
+            if self._counts is not None:
+                with self._counts_lock:
+                    if old_path in self._counts:
+                        self._counts[new_path] = self._counts.pop(old_path)
         except Exception:  # noqa: BLE001
             pass

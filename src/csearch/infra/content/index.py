@@ -150,6 +150,9 @@ class ContentIndex:
             （词数优先，词频次之）。
         """
         with self._lock:
+            if len(groups) == 1:
+                # 最常见的单组查询（无 OR）直接返回，不必再建一个合并字典
+                return self._match_group(groups[0])
             out: dict[int, tuple[int, int]] = {}
             for group in groups:
                 partial = self._match_group(group)
@@ -161,6 +164,12 @@ class ContentIndex:
 
     def _match_group(self, terms: list[str]) -> dict[int, tuple[int, int]]:
         """一个 AND 组：先取最短的倒排表当候选，再逐个与其它词条求交。"""
+        if len(terms) == 1:
+            arr = self._postings(terms[0])
+            if arr is None:
+                return {}
+            # 单词项快路径：一趟字典推导（省掉中间 {frn: tf} 字典 + 再拷一遍）
+            return {packed >> FRN_SHIFT: (1, packed & TF_MASK) for packed in arr}
         maps: list[dict[int, int]] = []
         for term in terms:
             arr = self._postings(term)

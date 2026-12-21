@@ -54,7 +54,6 @@ class AppState:
     total: int = 0
     searching: bool = False
     elapsed_ms: float = 0.0
-    max_ext: float = 0.0  # 列表当前最大滚动范围（on_scroll 同步，滚轮夹紧用）
 
     # ---- 索引引擎状态 ----
     engine_ok: bool = True          # 引擎存在（可用）
