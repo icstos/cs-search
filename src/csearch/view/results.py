@@ -601,8 +601,25 @@ def _indexing_card(ctx: AppContext) -> ui.Control:
     )
 
 
-def _empty_hint(scope: str) -> ui.Control:
+def _empty_hint(scope: str, path_filter: str = "") -> ui.Control:
     """搜到 0 条：走 cs-ui 的整块空态，图标底座 + 主文 + 下一步提示。"""
+    if path_filter:
+        if scope == "content":
+            return ui.empty_block(
+                "该路径下没有匹配的文档内容",
+                hint=(
+                    "确认路径存在且已加入内容搜索文件夹，或去掉开头的路径限定；"
+                    "路径带空格时用双引号包住"
+                ),
+                icon=ui.Icons.SEARCH_OFF,
+                height=None,  # 由 Stack 撑开，居中
+            )
+        return ui.empty_block(
+            "该路径下没有匹配的文件",
+            hint="确认路径存在，或去掉开头的路径限定；含空格的路径请用双引号包住",
+            icon=ui.Icons.SEARCH_OFF,
+            height=None,  # 由 Stack 撑开，居中
+        )
     if scope == "content":
         return ui.empty_block(
             "没有匹配的文档内容",
@@ -802,7 +819,7 @@ def Results(ctx: AppContext):
                 )
             )
         if not state.searching and not rows:
-            overlay.append(_empty_hint(state.scope))
+            overlay.append(_empty_hint(state.scope, state.path_filter))
 
         return ui.Column(
             expand=True,
@@ -825,6 +842,7 @@ def Results(ctx: AppContext):
             rows,
             empty_query,
             state.scope,
+            state.path_filter,
             state.card_columns,
             content_card,
             state.content_folders,

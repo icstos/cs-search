@@ -76,6 +76,11 @@ class QuerySpec:
     #: 搜索范围：``name`` 文件名（默认，原有行为）/ ``content`` 文本文档内容（倒排索引）。
     #: 进 spec 是为了让「范围」参与 ``last_query`` 比较：切范围 = 条件变了 → 要重查。
     scope: str = "name"
+    #: 前置路径限定（规范化的绝对路径，如 ``C:\\Users\\Shawn\\projects``）：
+    #: 关键词非空时只在「该目录自身及其全部子项」里匹配；关键词为空时列出该目录子树
+    #: 全部条目。由 ``build_query`` 从搜索框文本解析（见 ``models.querypath``），
+    #: 进 spec 同样是为了参与 ``last_query`` 比较与命中缓存键。
+    path: str = ""
 
 
 @dataclass(frozen=True)

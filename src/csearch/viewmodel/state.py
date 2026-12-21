@@ -32,6 +32,9 @@ class AppState:
     # 用户输入路径走 on_change → state.query，期间绝不下发。
     query_set: str = ""
     query_set_seq: int = 0
+    #: 当前搜索框前置路径限定的解析结果（空串 = 未限定；只用于界面反馈，
+    #: 真正的过滤在 QuerySpec.path）。由 ViewModel 随输入同步更新。
+    path_filter: str = ""
     category: str = "all"
     time_range: str = "any"
     size_range: str = "any"

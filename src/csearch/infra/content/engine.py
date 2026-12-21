@@ -524,7 +524,7 @@ class ContentIndexEngine:
             ``total`` 是全量命中数。
         """
         groups = tokenizer.parse_query(spec.keyword)
-        if not groups:
+        if not groups and not spec.path:
             return SearchOutcome(rows=[], total=0)
 
         with self._lock:
@@ -536,7 +536,11 @@ class ContentIndexEngine:
             handle = volumes.get(root)
             if handle is None:
                 continue
-            matched = indexes[root].match(groups)
+            if groups:
+                matched = indexes[root].match(groups)
+            else:
+                # 只写了前置路径（没有关键词）：列出该目录子树下已索引的全部文档
+                matched = {frn: (0, 0) for frn in indexes[root].doc_frns()}
             if not matched:
                 continue
             slots = array("I")
@@ -549,7 +553,7 @@ class ContentIndexEngine:
                 score[slot] = pair
             if not slots:
                 continue
-            # 与文件名搜索共用同一套结构化过滤（分类 / 时间 / 大小 / 排除文件夹）
+            # 与文件名搜索共用同一套结构化过滤（分类 / 时间 / 大小 / 排除文件夹 / 路径限定）
             for slot in handle.index.filter_slots(slots, spec, now):
                 matched_count, tf_sum = score[slot]
                 hits.append((handle, slot, matched_count, tf_sum))

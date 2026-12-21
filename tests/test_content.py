@@ -502,6 +502,15 @@ class ContentEngineTests(unittest.TestCase):
         by_name = self.engine.search(spec, "name", False, 0, 50)
         self.assertEqual([r.name for r in by_name.rows], ["a.txt", "b.md", "c.log"])
 
+    def test_path_scope(self) -> None:
+        """内容搜索也认前置路径：限定到子目录后只命中其中的文档；只写路径则列出子树全部文档。"""
+        self.assertEqual(self._search("python", path=self.sub).total, 1)  # 仅 sub/c.log
+        self.assertEqual(self._search("python", path=self.docs).total, 3)
+        self.assertEqual(self._search("python", path=self.other).total, 0)  # 不在内容文件夹内
+        sub_only = self._search("", path=self.sub)
+        self.assertEqual(sub_only.total, 2)
+        self.assertEqual({row.name for row in sub_only.rows}, {"c.log", "d.txt"})
+
     def test_persisted_and_reloaded(self) -> None:
         self.engine.stop()
         self.assertTrue(os.listdir(self.idx_dir))

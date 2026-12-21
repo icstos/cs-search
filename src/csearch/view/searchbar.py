@@ -177,12 +177,12 @@ def _search_field(ctx: AppContext, text: str) -> ui.TextField:
     return ui.TextField(
         value=text,
         hint_text=(
-            "搜索文档内容 · 空格分隔 = 同时包含 · OR = 任一包含"
+            "搜索文档内容 · 支持「路径 关键词」限定目录 · OR = 任一包含"
             if state.scope == "content"
             else (
                 r"正则模式：输入正则表达式匹配文件名，如 ^report.*\.xlsx$"
                 if state.use_regex
-                else "搜索文件名或路径 · 空格分隔多个关键词"
+                else "搜索文件名 · 开头写路径 + 空格可限定目录（如 C:\\work 报告）"
             )
         ),
         expand=True,

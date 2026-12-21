@@ -18,6 +18,13 @@ from csearch.viewmodel.context import AppContext
 from csearch.viewmodel.state import AppState
 
 
+def _path_label(path: str) -> str:
+    """状态栏展示用的短路径名（只取末级文件夹名；盘符根用全文）。"""
+    trimmed = path.rstrip("\\")
+    leaf = trimmed.rsplit("\\", 1)[-1] if "\\" in trimmed else trimmed
+    return leaf or path
+
+
 def _left_text(state: AppState) -> str:
     """左侧统计文案。"""
     if state.query.strip():
@@ -30,6 +37,9 @@ def _left_text(state: AppState) -> str:
             base += f"（最多加载 {MAX_LOADED} 条）"
         if state.selected:
             base += f"，已选中 {len(state.selected)} 项"
+        if state.path_filter:
+            # 前置路径限定生效时明确标出来（否则用户只看到结果变少，不知道为何）
+            base = f"限定路径 {_path_label(state.path_filter)} · {base}"
         return base
     return f"书签 {len(state.bookmarks)} 个 · 单击应用"
 

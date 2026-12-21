@@ -50,6 +50,7 @@ from csearch.models.constants import (
 )
 from csearch.models.entities import EngineStatus, QuerySpec, ResultItem, SearchOutcome
 from csearch.models.errors import EngineUnavailableError
+from csearch.models.querypath import split_path_prefix
 
 #: 变更监听回调：``(卷根, 变化的文件 FRN 集合, 是否需整卷复核)``。
 #: 内容索引引擎用它做「目录监听」——USN 增量应用完一批就通知，消费端自己防抖。
@@ -851,14 +852,18 @@ class MftIndexEngine:
         exclude: tuple[str, ...] = (),
         scope: str = "name",
     ) -> QuerySpec:
+        # 搜索框开头的绝对路径 = 路径限定（只在那个目录子树里搜），剩余部分是关键词。
+        # 正则/精确/前缀等匹配语法都在剩余关键词上生效，互不影响。
+        path, keyword = split_path_prefix(keyword)
         return QuerySpec(
-            keyword=keyword.strip(),
+            keyword=keyword,
             category=category,
             time_range=time_range,
             size_range=size_range,
             regex=regex,
             exclude=tuple(exclude),
             scope=scope,
+            path=path,
         )
 
     def search(

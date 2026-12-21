@@ -250,6 +250,10 @@ class VolumeIndex:
         self._exclude_cfg: tuple[str, ...] = ()
         #: 上次展开时的目录树版本（见 ``_dirs_version``）
         self._exclude_tree_version = -1
+        #: 上次路径限定展开结果（搜索通常连续沿用同一个路径，只保留最近一次）
+        self._path_cfg = ""
+        self._path_tree_version = -1
+        self._path_dirs: set[int] = set()
         #: 被排除的目录 FRN 集合：排除目录自身 + 它的全部后代目录。命中集过滤时
         #: 只看「条目的父目录在不在这里」→ O(1) 判定，不必逐条拼路径。
         self._excluded_dirs: set[int] = set()
@@ -583,6 +587,7 @@ class VolumeIndex:
                 spec.size_range,
                 spec.regex,
                 spec.exclude,
+                spec.path,
                 self._version,
             )
             if key in self._match_cache:
@@ -595,6 +600,8 @@ class VolumeIndex:
             result = self._apply_filters(hits, spec, now_seconds)
             if spec.exclude:
                 result = self._apply_excludes(result, spec.exclude)
+            if spec.path:
+                result = self._apply_path_scope(result, spec.path)
             # 只留最近一次：翻页 / 重绘会连续问同一个 spec，命中集不必重算
             self._match_cache.clear()
             self._match_cache[key] = result
@@ -842,11 +849,58 @@ class VolumeIndex:
         self._exclude_cfg = folders
         self._exclude_tree_version = self._dirs_version
 
-    def _resolve_dir_frn(self, folder: str) -> int | None:
-        """排除路径 → 本卷内该目录的 FRN；不在本卷 / 找不到 → ``None``。
+    # ------------------------------------------------------------------ 路径限定
+    def _apply_path_scope(
+        self, hits: array | None, path: str
+    ) -> array | None:
+        """只保留「指定目录自身 + 它的全部子项」的命中集。
 
-        沿路径逐级下钻：每一级用「父 FRN + 名字」在名称序里二分（``_find_slot``），
-        所以判定只花几微秒，不用遍历目录树。路径大小写不敏感（Windows 语义）。
+        与排除列表同一套做法：目标目录子树展开成目录 FRN 集合（按「路径 + 目录树
+        版本」缓存），过滤时只剩一次 set 成员判定 —— 命中集几十万条也不需要逐条拼
+        路径比较前缀。
+
+        Args:
+            hits: 命中槽位集（``None`` = 全部条目）。
+            path: 规范化的绝对路径（别的卷 / 不存在 / 不是目录 → 本卷无命中）。
+
+        Returns:
+            限定的命中槽位集（名称序不变）；命中为空时返回空数组
+            （不能返回 ``None``：那表示「全部命中」，会把整个卷都算进去）。
+        """
+        scope = self._path_subtree(path)
+        if not scope:
+            return array("I")
+        parent = self._parent
+        frn = self._frn
+        flags = self._flags
+        source: Iterable[int] = self._order if hits is None else hits
+        out = array("I")
+        append = out.append
+        for slot in source:
+            if parent[slot] in scope:
+                append(slot)
+            elif flags[slot] & FLAG_DIR and frn[slot] in scope:
+                # 限定目录自身（含更深层的子目录）：它们的父目录不一定也在子树里
+                append(slot)
+        return out
+
+    def _path_subtree(self, path: str) -> set[int]:
+        """指定目录 → 本卷内「它自己 + 全部后代目录」的 FRN 集合（懒展开 + 缓存）。"""
+        if path == self._path_cfg and self._path_tree_version == self._dirs_version:
+            return self._path_dirs
+        frn = self._resolve_dir_frn(path)
+        subtree = self._expand_subtree({frn}) if frn is not None else set()
+        self._path_cfg = path
+        self._path_tree_version = self._dirs_version
+        self._path_dirs = subtree
+        return subtree
+
+    def _resolve_dir_frn(self, folder: str) -> int | None:
+        """路径 → 本卷内该目录的 FRN；不在本卷 / 找不到 → ``None``。
+
+        排除列表、路径限定、内容文件夹共用：沿路径逐级下钻 —— 每一级用
+        「父 FRN + 名字」在名称序里二分（``_find_slot``），所以判定只花几微秒，
+        不用遍历目录树。路径大小写不敏感（Windows 语义）。
 
         Args:
             folder: 规范化后的绝对路径（如 ``D:\\cstos\\projects``）。
@@ -1249,12 +1303,14 @@ class VolumeIndex:
         """把外部给定的槽位集合套上查询条件里的结构化过滤（分类 / 时间 / 大小 / 排除）。
 
         内容搜索的命中是「FRN 集合」，与文件名搜索共用同一套谓词 —— 「文档 +
-        本周 + 大于 1MB + 排除文件夹」这些筛选在两种范围下行为完全一致。
+        本周 + 大于 1MB + 排除文件夹 + 路径限定」这些筛选在两种范围下行为完全一致。
         """
         with self._lock:
             hits = self._apply_filters(slots, spec, now_seconds)
             if spec.exclude:
                 hits = self._apply_excludes(hits, spec.exclude)
+            if spec.path:
+                hits = self._apply_path_scope(hits, spec.path)
             return hits
 
     # ================================================================== 增量

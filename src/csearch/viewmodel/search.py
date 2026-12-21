@@ -31,6 +31,7 @@ from csearch.models.constants import (
 from csearch.models.entities import QuerySpec, ResultItem, SearchOutcome
 from csearch.models.enums import DialogKind, Focus
 from csearch.models.errors import EngineUnavailableError
+from csearch.models.querypath import split_path_prefix
 
 if TYPE_CHECKING:
     from csearch.viewmodel.context import AppContext
@@ -91,6 +92,7 @@ class SearchViewModel:
         if value == self.state.query:
             return  # IME 组合等重复事件：跳过，避免无效搜索与多余重建
         self.state.query = value
+        self._sync_path_filter(value)
         # 结果列表激活时吞掉原生滚轮（由滚轮桥统一驱动）；书签面板等场景恢复透传
         self._s.session.set_wheel_swallow(bool(value.strip()))
         # 输入即作废所有在途搜索：过期结果静默丢弃，打字不被结果更新打断
@@ -128,6 +130,7 @@ class SearchViewModel:
         self.state.query = text
         self.state.query_set = text
         self.state.query_set_seq += 1
+        self._sync_path_filter(text)
         self._s.session.set_wheel_swallow(bool(text.strip()))
         self.state.seq += 1  # 作废在途搜索
         self.cancel_pending_debounce()
@@ -137,6 +140,15 @@ class SearchViewModel:
         if run:
             asyncio.create_task(self.run_search())
 
+    def _sync_path_filter(self, text: str) -> None:
+        """同步「前置路径限定」的界面反馈（真正的过滤在 QuerySpec.path）。
+
+        只在不相等时赋值：避免每次敲键都无意义地通知订阅者重绘。
+        """
+        path, _keyword = split_path_prefix(text)
+        if self.state.path_filter != path:
+            self.state.path_filter = path
+
     def _clear_results(self) -> None:
         self.state.searching = False
         self.state.results = []
@@ -144,6 +156,7 @@ class SearchViewModel:
         self.state.selected = set()
         self.state.expanded_matches = set()
         self.state.last_query = None
+        self.state.path_filter = ""
         self.state.applied_gen = self._s.search.generation
         self.state.applied_cgen = self.state.content.generation
         self._s.wheel_acc = 0.0
@@ -198,7 +211,7 @@ class SearchViewModel:
                 self.state.searching = False
                 return
         spec = self.current_spec()
-        if not spec.keyword:
+        if not spec.keyword and not spec.path:
             self.state.searching = False
             self.state.results = []
             self.state.total = 0
