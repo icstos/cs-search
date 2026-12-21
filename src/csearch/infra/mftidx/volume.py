@@ -1408,9 +1408,16 @@ class VolumeIndex:
         self._match_cache.clear()
         frn = self._frn[slot]
         if self._flags[slot] & FLAG_DIR and frn in self._dirs:
-            del self._dirs[frn]
-            self._paths.clear()
-            self._dirs_version += 1  # 目录树变了：排除子树缓存失效
+            # 同一个目录 FRN 可能刚被改名/移动（新槽位已写入 _dirs），此时再删旧槽位
+            # 不能把新名字对应的目录映射一起删掉，否则它的子项路径会全部断链。
+            start = self._name_off[slot]
+            label = self._name[start : start + self._name_len[slot]].decode(
+                "utf-8", "replace"
+            )
+            if self._dirs[frn] == (self._parent[slot], label):
+                del self._dirs[frn]
+                self._paths.clear()
+                self._dirs_version += 1  # 目录树变了：排除子树缓存失效
         self._perm.clear()
 
 

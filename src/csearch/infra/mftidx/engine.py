@@ -104,6 +104,26 @@ def _interesting(record: UsnRecord) -> bool:
     return not (0 < record.parent < METADATA_MAX_FRN and record.parent != ROOT_FRN)
 
 
+def _short_alias_like(name: str) -> bool:
+    """名字是否像 DOS 8.3 短名别名（全大写/数字、带 ``~N``、主干≤8 字符、扩展名≤3）。
+
+    用于同一 frn、同父目录的一次命名操作里，在「长名 + 8.3 短名」两条 CREATE /
+    RENAME_NEW 之间挑长名。不能只比字符串长度：短名别名（如 ``FINAL~1.TXT``）
+    可能比正式名（``final.txt``）还长。
+    """
+    stem, dot, ext = name.partition(".")
+    if "~" not in stem or len(stem) > 8 or len(ext) > 3:
+        return False
+    if dot and not ext:
+        return False
+    return name == name.upper() and not any(ch.isspace() for ch in name)
+
+
+def _name_rank(name: str) -> tuple[bool, int]:
+    """一次命名操作内候选名字的优先级：普通名优先于 8.3 短名，同级取更长者。"""
+    return (not _short_alias_like(name), len(name))
+
+
 def _human_size(size: int) -> str:
     """字节数 → 人类可读体积（空 / 0 不显示）。"""
     return human_size(size)
@@ -598,6 +618,14 @@ class IndexManager:
         改名在日志里是两条记录（旧名 + 新名），它们都会到达，所以索引侧只要
         「旧名删掉、新名插入」就自然完成改名；同一批里同名同父的创建会互相覆盖。
 
+        8.3 短名与长名会各来一条 CREATE / RENAME_NEW（同 frn、同父、中间没有
+        OLD/DELETE）：这是**同一次命名操作**的两条记录，只保留名字更长的那个。
+        不能在整批开始前给每个 FRN 全局挑一个最长名字 —— 那样「先创建成长名字、
+        同批里又改名成短名字」时，RENAME_NEW 会被当成重复记录跳过，RENAME_OLD
+        又把刚插入的长名字删掉，文件/目录就从索引里彻底消失（目录丢失还会让它
+        的子项路径断链，显示成不存在或缺失层级的路径）。所以这里按日志顺序处理，
+        只对「同一次命名操作里相邻出现」的短名前缀做去重，遇到 OLD/DELETE 就重置。
+
         Returns:
             ``(应用条数, 变化的文件 FRN 集合, 是否需整卷复核)``。目录事件不改
             FRN 语义但会改变「子树里有哪些文件」（如文件夹整体移入内容文件夹），
@@ -606,29 +634,34 @@ class IndexManager:
         applied = 0
         changed: set[int] = set()
         rescan = False
-        # 同一 frn 的创建/改名记录里，8.3 短名与长名会各来一条：取更长的那个
-        best_name: dict[int, UsnRecord] = {}
-        for record in records:
-            if not _interesting(record):
-                continue
-            if record.reason & (0x00000100 | 0x00002000):  # CREATE / RENAME_NEW
-                current = best_name.get(record.frn)
-                if current is None or len(record.name) > len(current.name):
-                    best_name[record.frn] = record
+        # frn → 本次批次里最近一次已应用的 (父 FRN, 名字)：只用于合并同一次
+        # 命名操作的 8.3 短名/长名重复记录，遇到删除/改名旧名记录就清掉。
+        naming: dict[int, tuple[int, str]] = {}
+
+        def _mark(record: UsnRecord) -> None:
+            nonlocal rescan
+            if record.is_dir:
+                rescan = True
+            else:
+                changed.add(record.frn)
 
         for record in records:
             if not _interesting(record):
                 continue
             if record.reason & (0x00000200 | 0x00001000):  # DELETE / RENAME_OLD
+                naming.pop(record.frn, None)
                 if index.remove(record.parent, record.name):
                     applied += 1
-                    if record.is_dir:
-                        rescan = True
-                    else:
-                        changed.add(record.frn)
-            elif record.frn in best_name:
-                if best_name[record.frn] is not record:
-                    continue
+                    _mark(record)
+                continue
+            if record.reason & (0x00000100 | 0x00002000):  # CREATE / RENAME_NEW
+                previous = naming.get(record.frn)
+                if previous is not None and previous[0] == record.parent:
+                    if _name_rank(record.name) <= _name_rank(previous[1]):
+                        # 同一次命名操作里的较短名字（8.3 别名）：忽略
+                        continue
+                    # 较短名字先到、长名字后到：撤掉刚插入的短名再写入长名
+                    index.remove(record.parent, previous[1])
                 size, mtime_code = self._stat(index, record.parent, record.name)
                 index.add(
                     record.frn,
@@ -638,21 +671,16 @@ class IndexManager:
                     size=size,
                     mtime_code=mtime_code,
                 )
+                naming[record.frn] = (record.parent, record.name)
                 applied += 1
-                if record.is_dir:
-                    rescan = True
-                else:
-                    changed.add(record.frn)
-            else:
-                size, mtime_code = self._stat(index, record.parent, record.name)
-                if index.touch(
-                    record.parent, record.name, size=size, mtime_code=mtime_code
-                ):
-                    applied += 1
-                    if record.is_dir:
-                        rescan = True
-                    else:
-                        changed.add(record.frn)
+                _mark(record)
+                continue
+            size, mtime_code = self._stat(index, record.parent, record.name)
+            if index.touch(
+                record.parent, record.name, size=size, mtime_code=mtime_code
+            ):
+                applied += 1
+                _mark(record)
         return applied, changed, rescan
 
     @staticmethod
