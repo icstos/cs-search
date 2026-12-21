@@ -34,6 +34,7 @@ from typing import Any
 import ui
 
 from csearch.models.constants import (
+    RESULT_LIST_PAD_Y,
     CONTENT_CARD_BOTTOM_GAP,
     CONTENT_CARD_GAP,
     CONTENT_CARD_HEIGHT,
@@ -797,7 +798,7 @@ def Results(ctx: AppContext) -> ui.Control:
             controls=rows,
             expand=True,
             spacing=0,
-            padding=ui.Padding(0, SP["1"], 0, SP["1"]),
+            padding=ui.Padding(0, RESULT_LIST_PAD_Y, 0, RESULT_LIST_PAD_Y),
             item_extent=ROW_HEIGHT if state.scope != "content" else None,
             build_controls_on_demand=True,  # 虚拟构建，仅渲染可视行，长列表高性能
             scroll=ui.Scrollbar(

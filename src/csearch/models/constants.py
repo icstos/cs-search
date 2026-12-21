@@ -259,6 +259,15 @@ MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT = 760, 480
 
 # --------------------------------------------------------------------- 结果列表
 ROW_HEIGHT = 30  # 固定行高（逻辑像素）：懒加载估算滚动范围 + 键盘跟随滚动
+#: 结果列表 ListView 的上下内边距（逻辑像素，与 results.py 的 padding 共用）：
+#: 可滚动范围 = 内容总高 + 2 * 该值 - 视口高，两边必须用同一个常量。
+RESULT_LIST_PAD_Y = 4
+#: 滚轮聚合节拍（秒）：一帧内连续到达的多次滚轮合并成一次 ``scroll_to``（约 60 帧/秒）
+WHEEL_FRAME_SEC = 0.016
+#: 滚轮停止后的静止确认时间（秒）：等客户端 ``on_scroll`` 回传真实位置后再切回基准
+WHEEL_SETTLE_SEC = 0.12
+#: 视口探测偏移（逻辑像素）：几乎不可察觉地触发一次 ``on_scroll``，换回 viewport 尺寸
+SCROLL_PROBE_OFFSET = 0.01
 HEADER_HEIGHT = 34  # 表头高度：比行高多 4px，给列标题与升降序箭头留视觉呼吸
 DEFAULT_COL_WIDTHS: dict[str, int] = {
     "name": 260,

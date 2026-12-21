@@ -455,7 +455,12 @@ def _content_item(path: str, matches: int) -> ResultItem:
 class SearchViewModelPerfTests(unittest.TestCase):
     def _vm(self) -> tuple[SearchViewModel, AppState, SimpleNamespace]:
         state = AppState()
-        services = SimpleNamespace(wheel_acc=0.0, max_extent=0.0)
+        services = SimpleNamespace(
+            wheel_acc=0.0,
+            max_extent=0.0,
+            viewport=0.0,
+            window=SimpleNamespace(viewport_size=lambda: (0.0, 0.0)),
+        )
         ctx = SimpleNamespace(state=state, services=services)
         return SearchViewModel(ctx), state, services  # type: ignore[arg-type]
 
@@ -490,17 +495,19 @@ class SearchViewModelPerfTests(unittest.TestCase):
 
     def test_on_scroll_writes_runtime_not_observable_state(self) -> None:
         vm, state, services = self._vm()
-        state.results = [_content_item("C:\\a.txt", 0)]
-        state.total = 1
+        state.results = [_content_item(f"C:\\r{i}.txt", 0) for i in range(20)]
+        state.total = 20
         state.last_query = _spec("a")
         vm.on_scroll(120.0, 480.0, 360.0)
-        self.assertEqual(services.wheel_acc, 120.0)
+        self.assertEqual(services.wheel_acc, 120.0)  # 20*30+8-360=248，120 在范围内
         self.assertEqual(services.max_extent, 480.0)
+        self.assertEqual(services.viewport, 360.0)
         self.assertFalse(hasattr(state, "max_ext"))
 
     def test_scroll_burst_starts_only_one_load_task(self) -> None:
         vm, state, _services = self._vm()
-        state.results = [_content_item("C:\\a.txt", 0)]
+        # 内容高 = 50*30 + 8 = 1508，视口 360 → 可滚 1148；900+360 已进入触底阈值
+        state.results = [_content_item(f"C:\\r{i}.txt", 0) for i in range(50)]
         state.total = 1000
         state.last_query = _spec("a")
         started = 0

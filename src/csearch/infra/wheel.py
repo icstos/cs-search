@@ -50,6 +50,18 @@ class _MSLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
+def wheel_pixel_delta(rest: float, delta: int) -> tuple[int, float]:
+    """把滚轮增量换算为整像素，并保留不足 1px 的余量供后续事件累计。
+
+    高分辨率滚轮 / 精细触控板常以远小于 120 的小数档上报；若每档单独四舍五入，
+    小增量会被抹成 0（而事件已被吞掉），表现为滚轮时灵时不灵。累计余量后每凑够
+    1px 才上报，方向与``正 = 内容向下``一致（WM_MOUSEWHEEL 正向与内容方向相反）。
+    """
+    total = rest - delta * _PX_PER_NOTCH / 120.0
+    whole = int(total)  # 向 0 截断：保留符号与小数余量
+    return whole, total - whole
+
+
 class LowLevelWheelBridge:
     """Wheel 端口实现：start() 启动钩子线程；窗口内滚轮量经 on_wheel(delta_px) 上报。
 
@@ -67,6 +79,7 @@ class LowLevelWheelBridge:
         # 必须持有回调引用，防止被 GC 后钩子回调地址失效
         self._proc = _LOWLEVEL_HOOK_PROC(self._callback)
         self._msg = wt.MSG()
+        self._wheel_rest = 0.0  # 不足 1px 的滚轮余量（仅钩子线程访问）
 
     # ------------------------------------------------------------ 对外接口
     def start(self) -> bool:
@@ -145,8 +158,8 @@ class LowLevelWheelBridge:
                 # mouseData 高 16 位为有符号滚轮增量（±120 一档，触控板可为小数档）
                 delta = ctypes.c_short(info.mouseData >> 16).value
                 if delta and self._inside_window(info.pt):
-                    # 取反转换为“正 = 内容向下”的像素增量
-                    px = -round(delta * _PX_PER_NOTCH / 120.0)
+                    # 取反转换为“正 = 内容向下”的像素增量，小数余量累计
+                    px, self._wheel_rest = wheel_pixel_delta(self._wheel_rest, delta)
                     if px:
                         self._on_wheel(px)
                     if self.swallow:  # 结果列表激活：吞掉原生滚轮，由桥统一驱动

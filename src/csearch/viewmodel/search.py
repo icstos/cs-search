@@ -24,8 +24,12 @@ from csearch.models.constants import (
     MAX_LOADED,
     PAGE_SIZE,
     RESULT_CHUNK,
+    RESULT_LIST_PAD_Y,
     ROW_HEIGHT,
+    SCROLL_PROBE_OFFSET,
     SYNC_TICK_MS,
+    WHEEL_FRAME_SEC,
+    WHEEL_SETTLE_SEC,
     content_item_height,
 )
 from csearch.models.entities import QuerySpec, ResultItem, SearchOutcome
@@ -81,6 +85,20 @@ class SearchViewModel:
         self._debounce_task: asyncio.Task[None] | None = None
         #: 底部自动加载下一页的唯一在途任务（滚动事件连发时不重复建任务）
         self._load_task: asyncio.Task[None] | None = None
+        #: 滚轮滚动泵的唯一在途任务（帧合并 + 单飞，不阻塞事件桥）
+        self._scroll_task: asyncio.Task[None] | None = None
+        #: 待应用的滚轮像素增量（同一帧内的多次滚轮累加后一次下发）
+        self._wheel_pending: float = 0.0
+        #: 当前滚轮目标的绝对偏移（None = 空闲，以 wheel_acc 的真实位置为基准）
+        self._wheel_target: float | None = None
+        #: 键盘/程序化绝对跳转（下一拍由滚动泵优先执行）
+        self._scroll_jump: float | None = None
+        #: 结果集重置代数：变化后在途滚动泵立即静默退出（旧指令不得落到新结果上）
+        self._scroll_epoch: int = 0
+        #: 滚动泵唤醒信号（跳转 / 重置 / 静止期新滚轮立即处理）
+        self._scroll_wake = asyncio.Event()
+        #: 窗口版面占高 = 页面高度 - 列表视口高（窗口缩放时据此推算新视口）
+        self._chrome_height: float | None = None
         #: 内容模式每项顶部像素偏移的前缀和缓存（按引用身份校验）
         self._offset_rows: list[ResultItem] | None = None
         self._offset_expanded: set[str] | None = None
@@ -166,8 +184,7 @@ class SearchViewModel:
         self.state.path_filter = ""
         self.state.applied_gen = self._s.search.generation
         self.state.applied_cgen = self.state.content.generation
-        self._s.wheel_acc = 0.0
-        self._s.max_extent = 0.0
+        self._reset_scroll()
 
     # ------------------------------------------------------------------ 搜索主流程
     def current_spec(self) -> QuerySpec:
@@ -273,8 +290,7 @@ class SearchViewModel:
         # 查询开始时的代次：查询期间若又有变更落库，下一拍 sync 会再补一次
         self.state.applied_gen = gen
         self.state.applied_cgen = self.state.content.generation
-        self._s.wheel_acc = 0.0
-        self._s.max_extent = 0.0  # 新结果集回到顶部
+        self._reset_scroll()  # 新结果集回到顶部（列表位置由下面的 _reset_scroll_top 显式置顶）
 
         # 空结果集必须显式清空：下面的分片循环在 len(rows) == 0 时一次都不执行，
         # 若不清空 state.results 会保留上一次的结果，界面残留旧行且看不到「无匹配结果」。
@@ -296,6 +312,7 @@ class SearchViewModel:
         else:
             self.state.selected, self.state.anchor = set(), -1
             self.state.expanded_matches = set()  # 新结果集：命中卡片的展开状态归零
+        await self._reset_scroll_top()
 
     # ------------------------------------------------------------------ 增量加载
     def no_more_to_load(self) -> bool:
@@ -323,11 +340,15 @@ class SearchViewModel:
             )
             if self.state.seq != seq:
                 return  # 期间查询已变化：丢弃过期分页
-            # 分片追加，批间让出事件循环
+            # 分片追加，批间让出事件循环。先拼好整页再按前缀切片——逐片
+            # `results + outcome.rows[:i + chunk]` 会把前面已追加的片再加一遍，
+            # 导致重复行且一次更新多渲染百余行（实测拖慢翻页期间滚轮响应）。
+            base_len = len(self.state.results)
+            combined = self.state.results + outcome.rows
             for i in range(0, len(outcome.rows), RESULT_CHUNK):
                 if self.state.seq != seq:
                     return
-                self.state.results = self.state.results + outcome.rows[: i + RESULT_CHUNK]
+                self.state.results = combined[: base_len + i + RESULT_CHUNK]
                 await asyncio.sleep(CHUNK_RENDER_GAP)
         except Exception:  # noqa: BLE001
             pass
@@ -486,32 +507,204 @@ class SearchViewModel:
             asyncio.create_task(self.run_search())
 
     # ------------------------------------------------------------------ 程序化滚动
-    async def scroll_results(self, delta: int | None = None, *, row: int | None = None) -> None:
-        """结果列表滚动：delta=相对像素；row=滚动到指定行（键盘导航跟随）。
+    async def scroll_results(
+        self, delta: int | None = None, *, row: int | None = None
+    ) -> None:
+        """结果列表滚动入口：delta = 相对像素（滚轮 / PageUp/Down）；row = 跳到指定行。
 
-        统一走列表 scroll_to() 绝对偏移（本地累计 wheel_acc，由 on_scroll 同步真实
-        位置），避免部分客户端 delta 滚动与原生滚轮互相抵消。
+        滚轮增量只累计并交给后台滚动泵（本调用立刻返回、不阻塞事件桥）：泵按帧
+        节拍把一帧内的多次滚轮合并成一次 ``scroll_to(offset)``，同一时刻只保留
+        一个在途调用；``row`` 走绝对跳转，优先于待应用滚轮，键盘导航即时响应。
         """
-        if not self.state.results:
+        if not self.state.results or self._s.scroll is None:
             return
+        if row is not None:
+            # 把选中行滚到视口中部附近（夹紧到精确滚动上限，由泵执行）
+            self._wheel_pending = 0.0
+            self._scroll_jump = max(0.0, self.row_offset(row) - 90)
+            self._scroll_wake.set()
+            self._ensure_scroll_pump()
+            return
+        if delta:
+            self._wheel_pending += float(delta)
+            self._scroll_wake.set()
+            self._ensure_scroll_pump()
+
+    def _ensure_scroll_pump(self) -> None:
+        """确保滚动泵已启动（同一时刻只有一个在途泵）。"""
+        task = self._scroll_task
+        if task is None or task.done():
+            self._scroll_task = asyncio.create_task(self._scroll_pump())
+
+    async def _scroll_pump(self) -> None:
+        """串行执行滚动指令：帧合并滚轮、严格夹紧边界、静止后交回真实位置基准。
+
+        为什么必须本地掌握上限（改前先读）：flet 客户端的 ``scroll_to(offset)``
+        直接 ``jumpTo``，**不做边界夹紧** —— 越界会先跳到越界像素，再由弹性物理
+        缓慢弹回（数百毫秒里持续发 on_scroll），滚轮连发就会与回弹互相打架。
+        因此上限不能用客户端上报值（列表追加/首屏时它还是旧值或 Sliver 估算值），
+        而用与视图同一套布局常量精确算出（``_max_scroll``），目标严格落在此区间内。
+        """
+        epoch = self._scroll_epoch
+        try:
+            while epoch == self._scroll_epoch:
+                if self._scroll_jump is not None:
+                    offset = self._scroll_jump
+                    self._scroll_jump = None
+                    if await self._ensure_viewport():
+                        target = self._clamp_offset(offset)
+                        self._wheel_target = target
+                        await self._send_and_pace(target)
+                    continue
+                if self._wheel_pending:
+                    delta = self._wheel_pending
+                    self._wheel_pending = 0.0
+                    if not await self._ensure_viewport():
+                        continue  # 视口未知：放弃这一批，宁可不动也不越界弹动
+                    base = (
+                        self._wheel_target
+                        if self._wheel_target is not None
+                        else self._s.wheel_acc
+                    )
+                    target = self._clamp_offset(base + delta)
+                    self._wheel_target = target
+                    await self._send_and_pace(target)
+                    continue
+                # 指令排空：短暂静止等待；新指令可立即唤醒（键盘跳转零等待）
+                self._scroll_wake.clear()
+                if self._wheel_pending or self._scroll_jump is not None:
+                    continue
+                try:
+                    await asyncio.wait_for(
+                        self._scroll_wake.wait(), timeout=WHEEL_SETTLE_SEC
+                    )
+                except asyncio.TimeoutError:
+                    pass
+                if epoch != self._scroll_epoch:
+                    return
+                if self._wheel_pending or self._scroll_jump is not None:
+                    continue
+                # 真正静止：以最后下达的目标作为下一次滚轮的真实位置基准
+                if self._wheel_target is not None:
+                    self._s.wheel_acc = self._wheel_target
+                self._wheel_target = None
+                return
+        finally:
+            if self._scroll_task is asyncio.current_task():
+                self._scroll_task = None
+
+    async def _send_and_pace(self, offset: float) -> None:
+        """发一次绝对偏移滚动，并让出一帧，把后续连续滚轮合并进下一拍。"""
+        started = time.monotonic()
+        target = self._s.scroll
+        if target is not None:
+            try:
+                await target.scroll_to(offset)
+            except Exception:  # noqa: BLE001
+                pass
+        remaining = WHEEL_FRAME_SEC - (time.monotonic() - started)
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+
+    async def _ensure_viewport(self) -> bool:
+        """确保列表视口高度已知；未知时先用一次几乎不可见的偏移探测触发 on_scroll。"""
+        if self._max_scroll() >= 0:
+            return True
         target = self._s.scroll
         if target is None:
+            return False
+        base = (
+            self._wheel_target
+            if self._wheel_target is not None
+            else max(0.0, self._s.wheel_acc)
+        )
+        try:
+            await target.scroll_to(base + SCROLL_PROBE_OFFSET)
+        except Exception:  # noqa: BLE001
+            return False
+        if self._max_scroll() >= 0:
+            return True
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+            if self._max_scroll() >= 0:
+                return True
+        return self._max_scroll() >= 0
+
+    async def _reset_scroll_top(self) -> None:
+        """新结果集：显式回到顶部，并借极小偏移探测换回视口尺寸。
+
+        flet 的 ListView 替换 controls 不会自动回顶、也不会上报视口；而
+        ``scroll_to`` 不做边界夹紧。0.01px 的偏移视觉上不可察觉，却足以触发
+        一次 on_scroll 回传 viewport / max_scroll_extent（内容不足一屏时会被客户端
+        立刻弹回 0，位移同样可忽略）。
+        """
+        target = self._s.scroll
+        if target is None or not self.state.results:
             return
         try:
-            if row is not None:
-                # 把选中行滚到视口中部附近，并夹紧到最大范围避免越界回弹
-                offset = max(0.0, self.row_offset(row) - 90)
-                if self._s.max_extent > 0:
-                    offset = min(offset, self._s.max_extent)
-                await target.scroll_to(offset)
-            elif delta:
-                acc = max(0.0, self._s.wheel_acc + delta)  # 负 offset 会被解释为距末尾
-                if self._s.max_extent > 0:
-                    acc = min(acc, self._s.max_extent)
-                self._s.wheel_acc = acc
-                await target.scroll_to(acc)
+            await target.scroll_to(SCROLL_PROBE_OFFSET)
         except Exception:  # noqa: BLE001
             pass
+
+    def _reset_scroll(self) -> None:
+        """结果集重置：作废在途滚动指令并把本地滚动基准归零。"""
+        self._scroll_epoch += 1
+        self._scroll_task = None  # 旧泵在下一拍自行退出（不干扰新泵）
+        self._wheel_pending = 0.0
+        self._scroll_jump = None
+        self._wheel_target = None
+        self._s.wheel_acc = 0.0
+        self._s.max_extent = 0.0
+        self._scroll_wake.set()
+
+    def _content_height(self) -> float:
+        """结果列表内容总高（逻辑像素，不含上下内边距；与视图同一套布局常量）。"""
+        count = len(self.state.results)
+        if count <= 0:
+            return 0.0
+        if self.state.scope == "content":
+            return self._content_offsets()[count]
+        return float(count * ROW_HEIGHT)
+
+    def _effective_viewport(self) -> float:
+        """列表视口高度：优先用 on_scroll 回报值；窗口缩放后用「页高 - 版面占高」推算。"""
+        viewport = self._s.viewport
+        chrome = self._chrome_height
+        if chrome is not None:
+            try:
+                _width, page_height = self._s.window.viewport_size()
+            except Exception:  # noqa: BLE001
+                page_height = 0.0
+            if page_height > 0:
+                derived = page_height - chrome
+                if viewport <= 0 or abs(derived - viewport) > 0.5:
+                    return max(0.0, derived)
+        return viewport
+
+    def _max_scroll(self) -> float:
+        """可滚动到的最大偏移（精确布局值；视口未知回退上报值，仍未知返回 -1）。"""
+        viewport = self._effective_viewport()
+        if viewport <= 0:
+            return self._s.max_extent if self._s.max_extent > 0 else -1.0
+        height = self._content_height() + 2.0 * RESULT_LIST_PAD_Y
+        return max(0.0, height - viewport)
+
+    def _clamp_offset(self, offset: float) -> float:
+        """把绝对偏移夹进 [0, 最大滚动范围]（上限未知时只夹下界）。"""
+        value = max(0.0, offset)
+        limit = self._max_scroll()
+        if limit >= 0:
+            value = min(value, limit)
+        return value
+
+    def _remember_chrome_metrics(self, viewport: float) -> None:
+        """记录页面高度与列表视口之差（窗口缩放后无需等下一条 on_scroll 即可折算视口）。"""
+        try:
+            _width, page_height = self._s.window.viewport_size()
+        except Exception:  # noqa: BLE001
+            return
+        if page_height > 0 and viewport > 0:
+            self._chrome_height = max(0.0, page_height - viewport)
 
     def row_offset(self, row: int) -> float:
         """第 ``row`` 项顶部的像素偏移（键盘跟随滚动用）。
@@ -553,16 +746,30 @@ class SearchViewModel:
         return offsets
 
     def on_scroll(self, pixels: float, max_extent: float, viewport: float) -> None:
-        """列表滚动回调（view 提取滚轮参数后调用）。"""
-        # 持续同步真实滚动位置（非可观测容器：滚动事件不能触发全树状态通知）
-        self._s.wheel_acc = pixels
+        """列表滚动回调（view 提取滚轮参数后调用）。
+
+        空闲时把真实位置写回 ``wheel_acc``（滚轮泵的基准）；滚轮泵滚动期间以目标
+        为准，晚到的旧 on_scroll 不得把累计目标拽回旧位置（否则会周期性丢步）。
+        """
+        if viewport <= 0:
+            viewport = self._s.viewport
+        if viewport > 0:
+            self._s.viewport = viewport
+            self._remember_chrome_metrics(viewport)
         self._s.max_extent = max_extent
-        # 接近底部自动加载下一页（硬边界处不再触发，避免越界弹动）；
+        pos = max(0.0, pixels)
+        limit = self._max_scroll()
+        if limit >= 0:
+            pos = min(pos, limit)
+        if self._wheel_target is None:
+            self._s.wheel_acc = pos
+        # 接近底部自动加载下一页（用精确布局上限，避免 Sliver 估算值偏小/偏大）；
         # 在途任务只允许一个，滚动连发时不会堆出一串重复的加载协程。
+        load_limit = limit if limit >= 0 else max_extent
         if (
-            max_extent > 0
+            load_limit > 0
             and not self.no_more_to_load()
-            and pixels + viewport >= max_extent - 120
+            and pos + viewport >= load_limit - 120
         ):
             task = self._load_task
             if task is None or task.done():

@@ -1,6 +1,6 @@
 [project]
 name = "cs-search"
-version = "4.5.0"
+version = "4.5.1"
 description = "CSearch - 自研 MFT + FRN 树索引的极速文件搜索（ui 声明式，Windows）"
 readme = "README.md"
 requires-python = ">=3.12"
