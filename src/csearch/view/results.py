@@ -113,7 +113,7 @@ def _mode_key() -> str:
     ``#RRGGBB``，不会随 Flutter 的 ColorScheme 自动重解析。少了这一项，
     切主题后已有的行会停在旧模式的绿色上。
     """
-    return ui.core.theme.current_mode()
+    return ui.current_mode()
 
 
 def _clear_row_cache() -> None:
@@ -357,7 +357,8 @@ def _match_card(card: MatchCard, selected: bool) -> ui.Control:
     卡片本身不挂手势 —— 它在外层的行手势范围内，点卡片 = 点这一行（选中 / 双击
     打开 / 右键菜单都走同一套），而且每卡少两层控件（200 篇×多卡时这笔开销不小）。
     行号与片段合成**一个** Text（不同样式的 TextSpan）——比「徽标 Text + 片段 Text」
-    再省一个控件，且行号与片段永远基线对齐。
+    再省一个控件，且行号与片段永远基线对齐；flet 1.2 已修好 ``Text(spans=...)``
+    在 ``max_lines`` 处的省略号，单行卡片末尾能正常收省略号，不会按字硬裁。
     """
     accent = ON_SELECTED if selected else ACCENT
     secondary = SUB_ON_SELECTED if selected else TEXT_SUB

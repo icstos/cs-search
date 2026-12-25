@@ -4,12 +4,12 @@
 **索引内核是从零自研的「FRN 树 + 纯二进制索引」**：直接读 NTFS 的 ``$MFT``、以 FRN（文件引用号）
 建目录树、USN Change Journal 做增量 —— 不依赖 Everything、py-ntfs-quick-index 或任何第三方
 搜索 SDK；唯一的第三方库是 ``dissect.ntfs``（解析 ``$BOOT`` / ``$MFT`` 的物理分布）。
-UI 栈：Python 3.12 + cs-ui 0.2（自有组件库，底层 Flet 1.1.2）。
+UI 栈：Python 3.12 + **cs-ui 1.2.0**（自有组件库，底层 Flet 1.2.0；`pyproject.toml` 只声明 `cs-ui>=1.2.0,<1.3`，flet 由 cs-ui 自带同系列约束）。
 
 ## 快速开始
 
 ```powershell
-cd D:\cstos\projects\cs-search
+cd <项目根目录>/cs-search
 python -m pip install -e .   # 开发模式安装（首次 / 依赖变更后执行一次）
 csearch                      # 控制台入口；等价于 python main.py
 ```
@@ -63,7 +63,7 @@ FRN 树：每个条目只存「FRN + 父 FRN + 名字 + 属性 + 体积 + 修改
   两行式结果（默认按相关度降序）：第一行是文件（名称|路径|大小|修改时间|相关度），
   第二行是**命中卡片**——正文里每命中一处一张卡片（行号 `L16` + 前后文片段，命中词主色
   加粗，悬停看整段）；折叠时每篇先给 6 张 + 「展开全部 N 处 / 收起」胶囊，点它展开全部。
-- 搜索框无内容时**不显示搜索结果**，结果区展示书签面板；输入即搜（防抖 150ms）。
+- 搜索框无内容时**不显示搜索结果**，结果区展示书签面板；输入即搜（防抖 120ms）。
 - 书签卡片显示名称与条件摘要，点击应用、菜单重命名/删除。
 - 状态栏最右为明暗主题切换（点击在浅色/深色间切换并持久化，默认跟随系统）。
 
@@ -80,6 +80,18 @@ FRN 树：每个条目只存「FRN + 父 FRN + 名字 + 属性 + 体积 + 修改
 主题由 `cs-ui` 的主题运行时驱动（`ui.theme_state()` + `ui.apply_theme(page, state)`），
 强调色为蓝（`ui.PRIMARY_SEEDS["blue"]`）；对话框/菜单用 `ui.AlertDialog` 与
 M3 浮层阴影，通知用 cs-ui 的 `ui.Message`（顶部居中浮动，不遮挡状态栏；系统级通报才用 `ui.Notification`）。
+
+**UI 依赖基线（cs-ui 1.2.0 / flet 1.2.0）**：`pyproject.toml` 只声明
+`cs-ui>=1.2.0,<1.3`（cs-ui 自带同系列 flet 1.2.x，不直接声明或 import flet）。
+令牌与 `current_mode()` 从 `ui` 顶层公共面导入；`ui` 同名但语义不同的控件走
+`ui.ft.X` 兼容门面（当前仅设置行的原生开关 `ui.ft.Switch`）。flet 1.2 适配口径：
+键盘事件 `KeyboardEvent.key` 是 `KeyboardKey` 枚举（str 子类、与字符串值相等，
+`infra/ui_events.py::normalize_key` 两种都收）；`SegmentedButton.selected` 是
+`set[str]`；输入框边框只走 `border=`（`TextField` / `Dropdown` 不得再用已弃用的
+`border_radius` / `border_color` / `border_width` / `focused_border_*`）；
+`Text(spans=...)` 的省略号在 1.2 正常生效。`tests/test_ui_baseline.py` 把依赖下限
+与 cs-ui 的 `FLET_MIN` / `FLET_SERIES` 对账，并用 flet 自己的 `validate` 扫描
+搜索栏/设置四页/对话框/结果行控件树，弃用字段直接红灯。
 
 ## 功能
 
@@ -260,6 +272,7 @@ View ──▶ ViewModel ──▶ Service ──▶ Infra
 
 ```
 main.py                  极简入口（src 路径引导 + 委托 bootstrap.run）
+AGENTS.md                面向 AI 智能体/新人的开工说明（命令、硬约束、改哪里、改完同步）
 app.py                   独立介绍站点（ui 组件库，flet run app.py）
 src/                     src 布局：源码包根目录，安装与打包的单一来源
 └── csearch/
@@ -411,8 +424,8 @@ src 布局约定：包发现由 `pyproject.toml` 的 `[tool.setuptools.packages.
   `%APPDATA%/CSearch/runs.db`）；打开文件自动 +1，右键菜单"设置运行次数"可手动调整；
   该列为本地数据，不参与索引排序。
 - 索引数据：`%LOCALAPPDATA%/CSearch/index/<盘符>_<序列号>.csidx`（纯二进制，每卷一份，
-  可单独删除；删掉后下次以管理员启动会用 `$MFT` 重建该卷）。同目录的 `.cstate` 是 24 字节
-  USN 游标边车，删掉只会让下次启动多回放一段日志。
+  可单独删除；删掉后下次以管理员启动会用 `$MFT` 重建该卷）。USN 游标存在 `.csidx`
+  文件头里（与索引同一次落盘，不再另设边车文件），进程被强杀最多回放一段日志。
   环境变量覆盖：`CSEARCH_INDEX_DIR`（索引目录）、`CSEARCH_VOLUMES`（限定卷，如 `C:\;D:\`）、
   `CSEARCH_OFFLINE=1`（只加载已有索引，不扫 MFT、不读 USN —— 演示 / 无权限环境用）。
 - 内容索引数据：`%LOCALAPPDATA%/CSearch/index/<盘符>_<序列号>.csctx`（每卷一份，与 `.csidx`

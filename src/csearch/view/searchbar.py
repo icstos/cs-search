@@ -33,7 +33,6 @@ from csearch.view.theme import (
     TRACK,
     bottom_border,
     field_border,
-    radius_all,
     sym_padding,
 )
 from csearch.viewmodel.context import AppContext
@@ -121,18 +120,28 @@ def _dropdown(
     options: list[tuple[str, str]],
     width: int,
 ) -> ui.Control:
+    """工具栏筛选下拉：无边框、透明底、固定宽度的紧凑形态。
+
+    为什么不用 cs-ui ``SelectBox``（改前先读）：SelectBox 是表单字段 —— 高 42px、
+    描边、自带标签与可输入筛选，放进这条紧凑工具栏会比搜索框还抢眼，也塞不下三个
+    并排筛选。这里保留 flet 原生 Dropdown 只做「可选修饰」；flet 1.2 已修正尾部图标
+    与弹层宽度，不需要再手写菜单宽 / 位置补偿。文字样式走 ``ui.text_style`` 以保留
+    cs-ui 的随包字族（只给 size / color 的裸 TextStyle 会把主题里的 fontFamily 换掉）。
+
+    无边框 + 透明底：筛选是「可选修饰」，不该和搜索框抢注意力。刻意不放
+    leading_icon：M3 下拉的前导图标会吃掉 ~40px，窄工具栏里直接导致选中文本被裁成
+    一个字（实测「全部」只剩「全」）。
+    """
     return ui.Dropdown(
         value=value,
         width=width,
         dense=True,
         text_size=FS["small"],
-        text_style=ui.TextStyle(size=FS["small"], color=TEXT),
-        # 无边框 + 透明底：筛选是「可选修饰」，不该和搜索框抢注意力。
-        # 也刻意不放 leading_icon：M3 下拉的前导图标会吃掉 ~40px，窄工具栏里
-        # 直接导致选中文本被裁成一个字（实测「全部」只剩「全」）。
+        text_style=ui.text_style("small", color=TEXT),
         filled=False,
+        # 无边框（NoInputBorder 已无圆角概念）；flet 1.2 起 Dropdown.border_radius
+        # 已弃用、1.3 删除，圆角只能通过 border=OutlineInputBorder(...) 表达。
         border=ui.NoInputBorder(),
-        border_radius=radius_all(RAD["md"]),
         content_padding=ui.Padding(SP["2"], 0, SP["1"], 0),
         options=[ui.DropdownOption(key=k, text=v) for k, v in options],
         on_select=lambda e: ctx.search.on_filter(field_name, e.control.value),

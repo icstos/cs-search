@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import ui
-from ui.core.tokens import (
+# 令牌只从 ui 顶层公共面取（cs-ui 1.2 顶层导出），不再深引 ui.core.tokens：
+# 子模块路径是库内实现细节，升级时可能重组；顶层导出是跨版本契约。
+from ui import (
     FONT_SIZE,
     FONT_WEIGHT,
     ICON_SIZE,

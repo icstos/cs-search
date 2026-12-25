@@ -24,7 +24,7 @@ class UiTheme:
 
     def mode(self) -> str:
         """当前实际生效的模式（``system`` 已按系统亮度解析）。"""
-        return ui.core.theme.current_mode()
+        return ui.current_mode()
 
     def apply(self, mode: str) -> None:
         """下发模式并立即刷新页面；任何异常都吞掉，绝不影响主流程。"""

@@ -1,0 +1,380 @@
+"""UI 基线回归：cs-ui 1.2.0 / flet 1.2.0 的依赖下限与渲染期无弃用字段。
+
+对应 cs-ui 今日更新到 V1.2.0（flet 1.2.0 正式版基线、清理旧版本兼容）：
+
+1. **依赖基线**：``pyproject.toml`` 只声明 ``cs-ui>=1.2.0,<1.3``（cs-ui 自带同系列
+   flet 1.2.x），门槛与 cs-ui 自己的 ``ui.version.FLET_MIN`` / ``FLET_SERIES``
+   咬合，不抄死版本号；``src/csearch/__init__.py`` 与 ``pyproject.toml`` 的版本号
+   同值。
+2. **键名归一**：flet 1.2 的 ``KeyboardEvent.key`` 是 ``KeyboardKey`` 枚举（str 子类，
+   值与字符串相同），``normalize_key`` / ``to_key_stroke`` 对枚举与普通字符串给出
+   同一结果。
+3. **分段控件**：``SegmentedButton.selected`` 是 ``set[str]``；``_picked_value``
+   同时接受回调载荷 ``e.data``（列表）与控件 ``selected``（集合）。
+4. **不碰弃用字段 / 不直接依赖 flet**：把搜索栏、设置四页、对话框、结果行、菜单的
+   控件树建出来，用 flet 自己的 ``validate`` 逐个跑，``DeprecationWarning`` 即红灯；
+   源码级 AST 再拦住已弃用输入边框字段、旧 ``InputBorder`` 成员与直接 ``import flet``。
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import re
+import sys
+import tomllib
+import types
+import unittest
+import warnings
+from pathlib import Path
+from unittest import mock
+
+_SRC = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC) not in sys.path and (_SRC / "csearch").exists():
+    sys.path.insert(0, str(_SRC))
+
+from csearch import __version__ as csearch_version  # noqa: E402
+from csearch.infra.ui_events import normalize_key, to_key_stroke  # noqa: E402
+from csearch.models.constants import CATEGORIES  # noqa: E402
+from csearch.models.entities import MatchCard  # noqa: E402
+from csearch.view.dialogs import (  # noqa: E402
+    _dialog_shell,
+    _picked_value,
+    _settings_shell,
+)
+from csearch.view.menu import _hint, _separator  # noqa: E402
+from csearch.view.results import (  # noqa: E402
+    _empty_hint,
+    _match_card,
+    _match_toggle,
+    _table_header,
+)
+from csearch.view.searchbar import _dropdown, _search_field  # noqa: E402
+from csearch.viewmodel.state import AppState  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_ROOT = ROOT / "src" / "csearch"
+
+#: flet 1.2 起弃用（1.3.0 删除）的 FormFieldControl 边框字段。
+_DEPRECATED_BORDER_KWARGS = frozenset(
+    {
+        "border_radius",
+        "border_color",
+        "border_width",
+        "focused_border_color",
+        "focused_border_width",
+    }
+)
+#: flet 1.2 起弃用的旧 InputBorder 枚举成员（改由 OutlineInputBorder 等类表达）。
+_LEGACY_INPUT_BORDER_MEMBERS = frozenset({"OUTLINE", "UNDERLINE", "NONE"})
+#: 输入类控件名（只有它们在 ``border=`` 之外传边框字段才算弃用；Container 的
+#: ``border_radius`` 是合法属性，AST 不能一刀切）。
+_INPUT_CONTROLS = frozenset({"TextField", "Dropdown", "Input", "SelectBox"})
+
+
+# ── ① 依赖基线 ── #
+
+
+def _version_tuple(text: str) -> tuple[int, int, int]:
+    """``"1.2.0"`` / ``"1.3"`` → ``(1, 2, 0)`` / ``(1, 3, 0)``。"""
+    parts = re.findall(r"\d+", text)[:3]
+    return tuple(int(p) for p in (parts + ["0", "0", "0"])[:3])  # type: ignore[return-value]
+
+
+def _cs_ui_requirement() -> tuple[str, dict[str, str], list[str]]:
+    """读 ``pyproject.toml``：返回 (cs-ui 原始依赖, 比较符→版本, 全部依赖包名)。"""
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps: list[str] = list(pyproject["project"]["dependencies"])
+    raw = next((d for d in deps if d.strip().lower().startswith("cs-ui")), "")
+    spec = raw.strip()[len("cs-ui"):].strip()
+    clauses = {
+        op: version
+        for op, version in re.findall(r"(>=|<=|==|>|<)\s*([0-9][0-9A-Za-z.\-+]*)", spec)
+    }
+    names = [
+        re.match(r"^\s*([A-Za-z0-9_.-]+)", d).group(1).lower()  # type: ignore[union-attr]
+        for d in deps
+    ]
+    return raw, clauses, names
+
+
+class DependencyBaselineTests(unittest.TestCase):
+    """cs-ui 1.2.0 / flet 1.2.x 的声明与安装事实一致。"""
+
+    def test_cs_ui_floor_and_ceiling_match_cs_ui_supported_flet_series(self) -> None:
+        from ui import __version__ as ui_version
+        from ui.version import FLET_MIN, FLET_SERIES
+
+        raw, clauses, _ = _cs_ui_requirement()
+        self.assertTrue(raw, "pyproject.toml 缺少 cs-ui 依赖")
+        self.assertIn(">=", clauses, raw)
+        self.assertIn("<", clauses, raw)
+
+        lower = _version_tuple(clauses[">="])
+        upper = _version_tuple(clauses["<"])
+        major, minor = (int(p) for p in FLET_SERIES.split(".")[:2])
+        next_series = (major, minor + 1, 0)
+
+        self.assertLessEqual(lower, _version_tuple(FLET_MIN), "下限没覆盖 cs-ui 的 FLET_MIN")
+        self.assertEqual(upper, next_series, "上界应与 cs-ui 的 FLET_SERIES 一致")
+        # 手上装的 cs-ui 必须落在声明范围内（声明的下限不能比当前还新）
+        current = _version_tuple(ui_version)
+        self.assertGreaterEqual(current, lower)
+        self.assertLess(current, upper)
+
+    def test_flet_is_not_declared_directly(self) -> None:
+        """UI 只声明 cs-ui 这一个门面（flet 由 cs-ui 自带版本约束）。"""
+        _, _, names = _cs_ui_requirement()
+        offenders = [n for n in names if n == "flet" or n.startswith("flet-")]
+        self.assertEqual(offenders, [], f"不应直接声明 flet 依赖：{offenders}")
+
+    def test_package_version_matches_pyproject(self) -> None:
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(csearch_version, pyproject["project"]["version"])
+
+
+# ── ② 键盘事件归一 ── #
+
+
+class KeyboardEventNormalizationTests(unittest.TestCase):
+    """flet 1.2 的 KeyboardKey 枚举与普通字符串键名都能归一到业务键名。"""
+
+    def test_keyboard_key_enum_matches_plain_string(self) -> None:
+        import ui
+
+        cases = [
+            (ui.KeyboardKey.ESCAPE, "escape"),
+            (ui.KeyboardKey.ARROW_DOWN, "arrowdown"),
+            (ui.KeyboardKey.ARROW_UP, "arrowup"),
+            (ui.KeyboardKey.ENTER, "enter"),
+            (ui.KeyboardKey.DELETE, "delete"),
+            (ui.KeyboardKey.PAGE_DOWN, "pagedown"),
+            (ui.KeyboardKey.PAGE_UP, "pageup"),
+            (ui.KeyboardKey.HOME, "home"),
+            (ui.KeyboardKey.END, "end"),
+            (ui.KeyboardKey.F2, "f2"),
+            (ui.KeyboardKey.F5, "f5"),
+        ]
+        for key, expected in cases:
+            with self.subTest(key=key):
+                self.assertEqual(normalize_key(key), expected)
+                self.assertEqual(normalize_key(str(key)), expected)
+                stroke = to_key_stroke(types.SimpleNamespace(key=key, ctrl=False))
+                self.assertEqual((stroke.key, stroke.ctrl), (expected, False))
+
+    def test_unknown_keys_and_empty_values_stay_safe(self) -> None:
+        self.assertEqual(normalize_key("A"), "a")
+        self.assertEqual(normalize_key(""), "")
+        self.assertEqual(normalize_key(None), "")
+        self.assertEqual(to_key_stroke(types.SimpleNamespace(key=None, ctrl=True)).key, "")
+        self.assertTrue(to_key_stroke(types.SimpleNamespace(key="F5", ctrl=True)).ctrl)
+
+
+# ── ③ 分段控件集合语义 ── #
+
+
+class SegmentedValueTests(unittest.TestCase):
+    """flet 1.2 起 selected 是 set[str]，e.data 仍是列表，两个来源都能取到值。"""
+
+    def test_event_payload_list_wins(self) -> None:
+        event = types.SimpleNamespace(
+            data=["dark"], control=types.SimpleNamespace(selected={"light"})
+        )
+        self.assertEqual(_picked_value(event), "dark")
+
+    def test_falls_back_to_control_selected_set(self) -> None:
+        event = types.SimpleNamespace(
+            data=[], control=types.SimpleNamespace(selected={"system"})
+        )
+        self.assertEqual(_picked_value(event), "system")
+
+    def test_empty_selection_returns_empty_string(self) -> None:
+        event = types.SimpleNamespace(
+            data=None, control=types.SimpleNamespace(selected=set())
+        )
+        self.assertEqual(_picked_value(event), "")
+
+
+# ── ④ 控件树里没有弃用字段 ── #
+
+
+def _collect_controls(node: object, found: list[object]) -> list[object]:
+    """按渲染路径收齐控件：遇到还没渲染的组件先 ``before_update`` 出它的树。"""
+    from flet.components.component import Component
+    from flet.controls.control import Control
+
+    if node is None:
+        return found
+    if isinstance(node, Control):
+        found.append(node)
+        for field in dataclasses.fields(node):
+            if not field.name.startswith("_"):
+                _collect_controls(getattr(node, field.name, None), found)
+    elif isinstance(node, Component):
+        if node._b is None:
+            node.before_update()
+        _collect_controls(node._b, found)
+    elif dataclasses.is_dataclass(node):
+        for field in dataclasses.fields(node):
+            if not field.name.startswith("_"):
+                _collect_controls(getattr(node, field.name, None), found)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_controls(item, found)
+    return found
+
+
+class BuiltUiDeprecationTests(unittest.TestCase):
+    """用 flet 自己的 validate 扫一遍界面控件树：弃用字段直接红灯。"""
+
+    def _surfaces(self) -> list[object]:
+        import ui
+
+        ctx = mock.MagicMock()
+        ctx.state = AppState()
+        ctx.services.select_on_focus = False
+
+        surfaces: list[object] = [
+            _dropdown(ctx, "category", "all", CATEGORIES, 124),
+            _search_field(ctx, ""),
+            _table_header(ctx),
+            _match_card(MatchCard(1, "前文 ", "命中", " 后文"), False),
+            _match_toggle(ctx, 0, "展开全部 3 处", False, False),
+            _empty_hint("name"),
+            _empty_hint("content", r"C:\work"),
+            _separator(),
+            _hint("Ctrl+E"),
+            _hint("双击路径"),
+            _dialog_shell("标题", ui.Column(controls=[ui.Text("正文")]), [ui.TextButton("取消")]),
+        ]
+        # 带回选态分支的搜索框（TextSelection 分支）
+        ctx.services.select_on_focus = True
+        surfaces.append(_search_field(ctx, "abc"))
+        # 设置四页：常规（Switch / TextField）、外观（SegmentedButton）、搜索、内容搜索
+        for tab in ("general", "appearance", "search", "content"):
+            ctx.state.settings_tab = tab
+            surfaces.append(_settings_shell(ctx))
+        return surfaces
+
+    def test_no_flet_deprecated_fields_in_built_controls(self) -> None:
+        from flet.utils.validation import validate
+
+        controls: list[object] = []
+        for surface in self._surfaces():
+            _collect_controls(surface, controls)
+
+        # 守卫一下守卫本身：选择性收齐的关键控件必须在树里，防「空跑通过」
+        names = {type(c).__name__ for c in controls}
+        self.assertGreater(len(controls), 200)
+        self.assertTrue(
+            {"TextField", "Dropdown", "SegmentedButton", "Switch", "AlertDialog"}
+            <= names,
+            f"控件树没覆盖关键控件：{sorted(names)}",
+        )
+
+        offenders: list[str] = []
+        for control in controls:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                validate(control)
+            offenders += [
+                f"{type(control).__name__}: {warning.message}"
+                for warning in caught
+                if issubclass(warning.category, DeprecationWarning)
+            ]
+        self.assertEqual(
+            offenders,
+            [],
+            "用了 flet 已弃用的字段（1.3.0 会移除）：\n" + "\n".join(offenders),
+        )
+
+
+# ── ⑤ 源码级护栏 ── #
+
+
+class SourceContractScanTests(unittest.TestCase):
+    """AST 扫描：弃用输入边框字段、旧 InputBorder 成员、直接 import flet 不得回流。"""
+
+    @staticmethod
+    def _ui_chain(node: ast.AST) -> list[str]:
+        """把 ``ui.ft.TextField`` 之类的属性链拆成 ["ui", "ft", "TextField"]。"""
+        parts: list[str] = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+        return list(reversed(parts))
+
+    def test_no_deprecated_input_border_fields_or_legacy_members(self) -> None:
+        offenders: list[str] = []
+        for path in sorted(SOURCE_ROOT.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    chain = self._ui_chain(node.func)
+                    is_input_control = (
+                        len(chain) == 2
+                        and chain[0] == "ui"
+                        and chain[1] in _INPUT_CONTROLS
+                    ) or (
+                        len(chain) == 3
+                        and chain[0] == "ui"
+                        and chain[1] == "ft"
+                        and chain[2] in _INPUT_CONTROLS
+                    )
+                    if is_input_control:
+                        for kw in node.keywords:
+                            if kw.arg in _DEPRECATED_BORDER_KWARGS:
+                                offenders.append(
+                                    f"{path.name}:{node.lineno}: "
+                                    f"{'.'.join(chain)}({kw.arg}=…)"
+                                )
+                if isinstance(node, ast.Attribute):
+                    chain = self._ui_chain(node)
+                    if (
+                        len(chain) == 3
+                        and chain[0] == "ui"
+                        and chain[1] == "InputBorder"
+                        and chain[2] in _LEGACY_INPUT_BORDER_MEMBERS
+                    ) or (
+                        len(chain) == 4
+                        and chain[:2] == ["ui", "ft"]
+                        and chain[2] == "InputBorder"
+                        and chain[3] in _LEGACY_INPUT_BORDER_MEMBERS
+                    ):
+                        offenders.append(f"{path.name}:{node.lineno}: {'.'.join(chain)}")
+        self.assertEqual(offenders, [], "弃用的输入框边框写法：\n" + "\n".join(offenders))
+
+    def test_source_never_imports_flet_directly(self) -> None:
+        offenders: list[str] = []
+        for path in sorted(SOURCE_ROOT.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "flet" or alias.name.startswith("flet."):
+                            offenders.append(f"{path.name}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    module = node.module or ""
+                    if module == "flet" or module.startswith("flet."):
+                        offenders.append(f"{path.name}:{node.lineno}: from {module} import …")
+        self.assertEqual(offenders, [], "源码不应直接依赖 flet：\n" + "\n".join(offenders))
+
+    def test_same_name_compat_facade_is_whitelisted(self) -> None:
+        """``ui.ft.X`` 只允许 dialogs.py 的 Switch（cs-ui 同名 Switch 语义不同）。"""
+        allowed = {("dialogs.py", "Switch")}
+        offenders: list[str] = []
+        for path in sorted(SOURCE_ROOT.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute):
+                    chain = self._ui_chain(node)
+                    if len(chain) == 3 and chain[:2] == ["ui", "ft"]:
+                        if (path.name, chain[2]) not in allowed:
+                            offenders.append(f"{path.name}:{node.lineno}: {'.'.join(chain)}")
+        self.assertEqual(offenders, [], "未登记的 ui.ft 直通用法：\n" + "\n".join(offenders))
+
+
+if __name__ == "__main__":
+    unittest.main()

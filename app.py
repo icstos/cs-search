@@ -287,8 +287,8 @@ class LandingSite:
             animate_opacity=ui.Animation(700, ui.AnimationCurve.EASE_OUT),
         )
         self._hero_sub = ui.Text(
-            "基于 py-ntfs-quick-index（MFT + USN）与 cs-ui 构建的桌面文件搜索工具：\n"
-            "原生 IPC 直查、分页流式渲染、全局热键、系统托盘、运行历史与书签，开箱即用。",
+            "基于自研 MFT + FRN 树索引（USN 增量）与 cs-ui 构建的桌面文件搜索工具：\n"
+            "毫秒级搜索、分页流式渲染、全局热键、系统托盘、运行历史与书签，开箱即用。",
             size=15,
             color=self.p["sub"],
             text_align=ui.TextAlign.CENTER,
@@ -573,7 +573,7 @@ class LandingSite:
                 1,
                 "安装依赖",
                 "pip install -e .",
-                "需要 Python 3.12+ 与 py-ntfs-quick-index；首次建索引需要管理员权限。",
+                "需要 Python 3.12+ 与 cs-ui 1.2（自带 flet 1.2）；首次建索引需要管理员权限。",
             ),
             (
                 2,
@@ -635,7 +635,7 @@ class LandingSite:
                         ],
                     ),
                     ui.Text(
-                        "py-ntfs-quick-index + cs-ui · 桌面极速文件搜索",
+                        "自研 MFT + FRN 索引 + cs-ui · 桌面极速文件搜索",
                         size=12,
                         color=self.p["hint"],
                     ),

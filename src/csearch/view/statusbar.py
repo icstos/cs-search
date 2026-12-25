@@ -114,7 +114,7 @@ def _readonly_button(ctx: AppContext) -> ui.Control:
 
 def _theme_button(ctx: AppContext) -> ui.Control:
     """明暗切换：图标显示「点了会变成什么」，tooltip 说清当前状态。"""
-    is_dark = ui.core.theme.current_mode() == "dark"
+    is_dark = ui.current_mode() == "dark"
     return ui.IconButton(
         icon=ui.Icons.LIGHT_MODE if is_dark else ui.Icons.DARK_MODE,
         icon_size=ICON["sm"],

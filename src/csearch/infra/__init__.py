@@ -13,7 +13,7 @@ from csearch.infra.mftidx.engine import MftIndexEngine
 from csearch.infra.notifier import UiNotifier
 from csearch.infra.run_history import SqliteRunHistory
 from csearch.infra.tray import PystrayTray
-from csearch.infra.ui_events import to_key_stroke, to_window_event
+from csearch.infra.ui_events import normalize_key, to_key_stroke, to_window_event
 from csearch.infra.ui_theme import UiTheme
 from csearch.infra.ui_window import UiWindowAdapter
 from csearch.infra.wheel import LowLevelWheelBridge
@@ -34,6 +34,7 @@ __all__ = [
     "UiTheme",
     "UiWindowAdapter",
     "Win32Screen",
+    "normalize_key",
     "to_key_stroke",
     "to_window_event",
 ]

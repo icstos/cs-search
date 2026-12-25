@@ -1,11 +1,13 @@
 [project]
 name = "cs-search"
-version = "4.5.1"
+version = "4.5.2"
 description = "CSearch - 自研 MFT + FRN 树索引的极速文件搜索（ui 声明式，Windows）"
 readme = "README.md"
 requires-python = ">=3.12"
+# UI 只声明 cs-ui 这一个门面：cs-ui 1.2.0 与 flet 1.2.x 同基线并自带版本约束，
+# 应用不再直接依赖 flet；上界与 cs-ui 的 FLET_SERIES（1.2）一致，跨次版本先复核。
 dependencies = [
-    "cs-ui>=0.2.0",
+    "cs-ui>=1.2.0,<1.3",
     "dissect.ntfs>=3.16",
     "pynput>=1.7",
     "pystray>=0.19.5",

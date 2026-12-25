@@ -4,7 +4,7 @@
 viewmodel 只表达「要提示什么」，不关心用哪种控件呈现。
 
 为什么用 ``Message``（而不是 ``Notification`` 或裸 ``SnackBar``）：
-- cs-ui 0.2 把原来的 ``Toast`` 拆成了两支 —— ``Message`` 是「我做了什么」的回执
+- cs-ui 把原来的 ``Toast`` 拆成了两支 —— ``Message`` 是「我做了什么」的回执
   （短、居中、几秒即走），``Notification`` 是「系统发生了什么」的通报（带标题、
   贴角、可常驻）。本应用的提示全部是前者，用 ``Notification`` 会像报警。
 - 裸 ``SnackBar`` 走弹层栈、一次只能一条、位置钉在底部，会盖住状态栏。

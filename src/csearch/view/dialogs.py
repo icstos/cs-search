@@ -5,7 +5,7 @@
 
 两个实现要点（改前先读）：
 
-1. ``ui.use_dialog`` 在 flet 1.0 里是**渲染期钩子**：调用它时把「要显示的控件」
+1. ``ui.use_dialog`` 在 flet 1.x（1.2 同）里是**渲染期钩子**：调用它时把「要显示的控件」
    作为参数传进去（不显示时传 ``None``），它本身不返回任何东西。写成
    ``show = ui.use_dialog(None); show(shell)`` 是旧 API 的用法 —— ``show`` 是 None，
    点开会抛 TypeError，表现为「按钮点了没反应」。
@@ -205,7 +205,13 @@ def _switch_row(
     *,
     disabled: bool = False,
 ) -> ui.Control:
-    """设置行：左边标签 + 说明，右边开关（开关即改即生效，没有「保存」）。"""
+    """设置行：左边标签 + 说明，右边开关（开关即改即生效，没有「保存」）。
+
+    开关取 ``ui.ft.Switch``（flet 原生），不是 ``ui.Switch``：cs-ui 名下同名的
+    ``Switch`` 是「标签 + 说明 + 开关」于一体的表单字段组件（``on_toggle``），
+    而这里左侧已经是自定义的两层文案且要 expand 撑满整行。同名但语义不同的控件
+    走 ``ui.ft`` 兼容门面（cs-ui 1.2 的 ``ui.ft`` 就是 flet 模块）。
+    """
     return ui.Row(
         spacing=SP["3"],
         vertical_alignment=ui.CrossAxisAlignment.CENTER,
@@ -281,7 +287,11 @@ def _general_pane(ctx: AppContext) -> ui.Control:
 
 
 def _picked_value(e: Any) -> str:
-    """取分段控件的选中值：``e.data``（列表）优先，读不到再退回控件的 ``selected``。"""
+    """取分段控件的选中值：``e.data``（列表）优先，读不到再退回控件的 ``selected``。
+
+    flet 1.2 起 ``SegmentedButton.selected`` 固定是 ``set[str]``（不能按下标取）；
+    回调载荷 ``e.data`` 仍是选中值列表。两个来源都接受，升级 / 客户端回写都不怕。
+    """
     data = e.data
     if isinstance(data, (list, tuple, set, frozenset)) and data:
         return str(next(iter(data)))
