@@ -205,6 +205,18 @@ class RunHistoryRenameTests(unittest.TestCase):
 
 
 # ===================================================================== 视图模型
+class _FakeClipboard:
+    """Clipboard 端口替身：记录写入文本，可按需返回错误。"""
+
+    def __init__(self, error: str | None = None) -> None:
+        self.error = error
+        self.texts: list[str] = []
+
+    async def set_text(self, text: str) -> str | None:
+        self.texts.append(text)
+        return self.error
+
+
 class _FakeFiles:
     def __init__(self, rename_result=(None, None)) -> None:
         self.calls: list[tuple] = []
@@ -239,7 +251,7 @@ class _FakeHistory:
 
 
 class ActionTests(unittest.TestCase):
-    def _vm(self, files=None):
+    def _vm(self, files=None, clipboard: _FakeClipboard | None = None):
         state = AppState()
         files = files or _FakeFiles()
         history = _FakeHistory()
@@ -255,7 +267,11 @@ class ActionTests(unittest.TestCase):
         def toast(msg: str) -> None:
             toasts.append(msg)
 
-        services = SimpleNamespace(files=files, history=history, toast=toast)
+        if clipboard is None:
+            clipboard = _FakeClipboard()
+        services = SimpleNamespace(
+            files=files, history=history, clipboard=clipboard, toast=toast
+        )
         ctx = SimpleNamespace(state=state, services=services, selection=selection)
         vm = ActionsViewModel(ctx)
         return vm, state, files, history, toasts
@@ -333,6 +349,45 @@ class ActionTests(unittest.TestCase):
         vm.confirm_rename()
         self.assertIsNone(state.dialog)
         self.assertEqual(files.calls, [])
+
+    def test_copy_paths_writes_newline_joined_text(self) -> None:
+        clipboard = _FakeClipboard()
+        vm, state, _f, _h, toasts = self._vm(clipboard=clipboard)
+        state.results = [_item("C:\\dir\\a.txt"), _item("C:\\dir\\b.txt")]
+
+        asyncio.run(vm.copy_paths())
+
+        self.assertEqual(clipboard.texts, ["C:\\dir\\a.txt\nC:\\dir\\b.txt"])
+        self.assertTrue(any("已复制 2 个完整路径" in t for t in toasts))
+
+    def test_copy_names_writes_newline_joined_names(self) -> None:
+        clipboard = _FakeClipboard()
+        vm, state, _f, _h, toasts = self._vm(clipboard=clipboard)
+        state.results = [_item("C:\\dir\\a.txt"), _item("C:\\dir\\b.txt")]
+
+        asyncio.run(vm.copy_names())
+
+        self.assertEqual(clipboard.texts, ["a.txt\nb.txt"])
+        self.assertTrue(any("已复制 2 个文件名" in t for t in toasts))
+
+    def test_copy_reports_clipboard_error(self) -> None:
+        clipboard = _FakeClipboard(error="剪贴板被占用")
+        vm, state, _f, _h, toasts = self._vm(clipboard=clipboard)
+        state.results = [_item("C:\\dir\\a.txt")]
+
+        asyncio.run(vm.copy_paths())
+
+        self.assertEqual(clipboard.texts, ["C:\\dir\\a.txt"])
+        self.assertTrue(any("复制失败：剪贴板被占用" in t for t in toasts))
+
+    def test_copy_without_selection_toasts_hint(self) -> None:
+        clipboard = _FakeClipboard()
+        vm, _state, _f, _h, toasts = self._vm(clipboard=clipboard)
+
+        asyncio.run(vm.copy_paths())
+
+        self.assertEqual(clipboard.texts, [])
+        self.assertIn("未选中任何文件", toasts)
 
     def test_copy_cut_and_properties(self) -> None:
         vm, state, files, _h, toasts = self._vm()

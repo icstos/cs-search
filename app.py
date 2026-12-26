@@ -69,17 +69,6 @@ def _save_theme(theme: str) -> None:
         pass
 
 
-def _copy_text(text: str) -> bool:
-    """复制到剪贴板：优先 pyperclip（桌面），失败返回 False。"""
-    try:
-        import pyperclip
-
-        pyperclip.copy(text)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
-
-
 class LandingSite:
     """介绍站点：持有页面与主题状态，按区块构建界面。"""
 
@@ -89,6 +78,7 @@ class LandingSite:
         self.scroll_offset = 0.0
         self.menu_open = False
         self._mobile_menu: ui.Container | None = None
+        self._clipboard = ui.Clipboard()
 
     # ------------------------------------------------------------------ 基础
     @property
@@ -556,7 +546,9 @@ class LandingSite:
                                 ui.Icons.CONTENT_COPY,
                                 icon_size=16,
                                 tooltip="复制命令",
-                                on_click=lambda e, c=cmd: self._copy(c),
+                                on_click=lambda e, c=cmd: self.page.run_task(
+                                    self._copy, c
+                                ),
                             ),
                         ],
                     ),
@@ -564,8 +556,14 @@ class LandingSite:
             )
         return self._card(ui.Column(spacing=8, controls=body))
 
-    def _copy(self, cmd: str) -> None:
-        self.snack("命令已复制" if _copy_text(cmd) else "复制失败，请手动选择文本复制")
+    async def _copy(self, cmd: str) -> None:
+        """经 cs-ui 的 Clipboard 服务写入命令并给出提示。"""
+        try:
+            await self._clipboard.set(cmd)
+        except Exception:  # noqa: BLE001
+            self.snack("复制失败，请手动选择文本复制")
+            return
+        self.snack("命令已复制")
 
     def _quickstart(self) -> ui.Control:
         steps = [

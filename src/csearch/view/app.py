@@ -39,6 +39,27 @@ class FileFolderPicker:
         return str(chosen) if chosen is not None else None
 
 
+class UiClipboard:
+    """把 cs-ui 的 ``Clipboard`` 服务适配成 viewmodel 的 Clipboard 端口。
+
+    flet 剪贴板是页面级异步服务（RPC 到客户端），必须在组件渲染期用 ``use_ref``
+    构造并挂到页面；写入失败（客户端断开 / 系统占用）统一转成可展示错误信息。
+    """
+
+    __slots__ = ("_service",)
+
+    def __init__(self, service: ui.Clipboard) -> None:
+        self._service = service
+
+    async def set_text(self, text: str) -> str | None:
+        """写入文本到系统剪贴板；成功返回 ``None``，失败返回错误信息。"""
+        try:
+            await self._service.set(text)
+        except Exception as exc:  # noqa: BLE001 —— 统一变成提示文案，不崩界面
+            return str(exc) or type(exc).__name__
+        return None
+
+
 def _subscribe_ui_state(ctx: AppContext) -> None:
     """把根组件挂到 ``ctx.state`` 的变更通知上（**全局重绘的总开关**）。
 
@@ -76,6 +97,9 @@ def App() -> ui.Control:
     # 否则它的 flet 服务永远挂不到页上（点「添加文件夹」会报“未挂到页面”）
     file_dialog_ref = ui.use_ref(ui.FileDialog)
     ctx.services.folder_picker = FileFolderPicker(file_dialog_ref.current)
+    # 注册剪贴板端口：Clipboard 同样是页面级服务，必须在组件上下文里构造（use_ref 只建一份）
+    clipboard_ref = ui.use_ref(ui.Clipboard)
+    ctx.services.clipboard = UiClipboard(clipboard_ref.current)
 
     tasks: dict[str, asyncio.Task] = {}
 

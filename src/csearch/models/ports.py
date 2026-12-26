@@ -134,10 +134,6 @@ class FileOps(Protocol):
 
     def reveal_items(self, items: list[ResultItem]) -> list[str]: ...
 
-    def copy_paths(self, items: list[ResultItem]) -> str | None: ...
-
-    def copy_names(self, items: list[ResultItem]) -> str | None: ...
-
     def copy_files(self, items: list[ResultItem]) -> str | None: ...
 
     def cut_files(self, items: list[ResultItem]) -> str | None: ...
@@ -313,6 +309,17 @@ class FolderPicker(Protocol):
     """
 
     async def pick(self, *, title: str = "") -> str | None: ...
+
+
+@runtime_checkable
+class Clipboard(Protocol):
+    """系统剪贴板文本写入：由 view 层用 cs-ui 的 ``Clipboard`` 服务注册实现。
+
+    flet 的剪贴板是页面级异步服务（经客户端 RPC 执行），因此不走线程池；
+    viewmodel 直接 ``await``，成功返回 ``None``，失败返回可直接展示的错误信息。
+    """
+
+    async def set_text(self, text: str) -> str | None: ...
 
 
 # ===================================================================== 工厂端口

@@ -237,6 +237,8 @@ M3 浮层阴影，通知用 cs-ui 的 `ui.Message`（顶部居中浮动，不遮
    删除），删除默认移入回收站（无需确认，可恢复）。其中：
    - 「复制 / 剪切」写入系统文件剪贴板（`CF_HDROP` + `Preferred DropEffect`）：在资源管理器里
      Ctrl+V 即可粘贴副本 / 移动原文件（不是贴一行路径文本 —— 那是「复制完整路径」）；
+   - 「复制完整路径 / 复制文件名」经 cs-ui 的 `Clipboard` 服务写入文本剪贴板（页面级异步服务，
+     由 `view/app.py::UiClipboard` 适配成 `Clipboard` 端口，不再依赖 pyperclip）；
    - 「重命名」（`F2`）：对话框预填当前名称，校验 Windows 命名规则（非法字符 / 结尾空格与点 /
      保留设备名 / 长度）；成功后结果行即时刷新（不等 USN 同步，只读模式下也生效），运行次数
      历史跟着迁到新路径，内容模式按路径记的「展开全部」状态也迁过去；失败时对话框保留可改；
@@ -317,7 +319,7 @@ src/                     src 布局：源码包根目录，安装与打包的单
     ├── service/         服务层：编排核心业务流程，只依赖抽象接口
     │   ├── search.py    查询构建 → 分页检索 → 运行次数回填（按 scope 分发：文件名 / 内容）
     │   ├── content.py   内容索引能力（状态 / 配置 / 重建 / 停止）
-    │   ├── files.py     文件动作（全部入线程池）
+    │   ├── files.py     文件系统动作（入线程池；文本剪贴板由 VM 经 Clipboard 端口异步写入）
     │   ├── history.py   运行历史（同步仓储 → 异步 API）
     │   ├── bookmarks.py 书签业务规则（默认命名 / ID 生成 / 增删改）
     │   ├── config.py    配置业务规则（非法热键回退默认）
@@ -466,16 +468,3 @@ src 布局约定：包发现由 `pyproject.toml` 的 `[tool.setuptools.packages.
   代价是条目数比「一文件一条」多约 3%（真机 1,166,026 条），体积增加不到 1MB。
 - 极少数未清理的僵尸记录（MFT 里 in use 但目录已删）可能出现在结果里，重新建索引即消失。
 - 删除默认移入回收站（send2trash），可恢复，无需确认。
-
-内容由AI生成
-
----
-AIGC:
-  Label: "1"
-  ContentProducer: 001191340100MA8QP9WJ5400000
-  ProduceID: 97b8e605-39ad-4e3d-8545-c4067bf37176:c5b182c1-2416-428c-a765-532736462d24
-  ReservedCode1: ""
-  ContentPropagator: 001191340100MA8QP9WJ5400000
-  PropagateID: 97b8e605-39ad-4e3d-8545-c4067bf37176:c5b182c1-2416-428c-a765-532736462d24
-  ReservedCode2: ""
----

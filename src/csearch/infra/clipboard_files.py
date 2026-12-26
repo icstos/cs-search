@@ -1,6 +1,6 @@
 """把文件对象写进 Windows 剪贴板（``CF_HDROP`` + ``Preferred DropEffect``）。
 
-为什么不用 pyperclip（改前先读）：pyperclip 只能写纯文本 —— 在资源管理器按 Ctrl+V
+为什么文件对象不走文本剪贴板（改前先读）：文本剪贴板只能写纯文本 —— 在资源管理器按 Ctrl+V
 只会贴出一行路径文字，而不是「复制 / 移动文件」。资源管理器认的是 ``CF_HDROP``
 （DROPFILES 头 + 以 NUL 分隔的 UTF-16LE 路径列表）；「剪切」再靠 ``Preferred
 DropEffect`` 剪贴板格式区分（DROPEFFECT_MOVE=2 表示粘贴时移动原文件，默认是复制）。

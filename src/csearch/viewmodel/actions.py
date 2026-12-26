@@ -114,7 +114,7 @@ class ActionsViewModel:
         if not items:
             self._s.toast("未选中任何文件")
             return
-        error = await self._s.files.copy_paths(items)
+        error = await self._copy_text("\n".join(item.full_path for item in items))
         self._s.toast(
             f"复制失败：{error}" if error else f"已复制 {len(items)} 个完整路径"
         )
@@ -124,8 +124,15 @@ class ActionsViewModel:
         if not items:
             self._s.toast("未选中任何文件")
             return
-        error = await self._s.files.copy_names(items)
+        error = await self._copy_text("\n".join(item.name for item in items))
         self._s.toast(f"复制失败：{error}" if error else f"已复制 {len(items)} 个文件名")
+
+    async def _copy_text(self, text: str) -> str | None:
+        """写入系统剪贴板（cs-ui Clipboard 服务）；返回错误信息或 ``None``。"""
+        clipboard = self._s.clipboard
+        if clipboard is None:
+            return "剪贴板服务尚未就绪"
+        return await clipboard.set_text(text)
 
     async def copy_files(self) -> None:
         """复制选中文件到剪贴板（CF_HDROP）：资源管理器 Ctrl+V 粘贴出副本。"""

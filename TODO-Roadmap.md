@@ -1,5 +1,6 @@
 # Roadmap
 
+# 概述
 > 下方 ini 块为已按当前实现校准的项目规格；TODO 段保留历史修复记录，便于追溯踩坑原因。
 
 ## 特性
@@ -25,7 +26,7 @@
 3.  异步规则：所有 SDK 同步调用必须通过 `asyncio.to_thread` 放入线程池执行，**严禁阻塞 UI 事件循环**，保证 UI 全程无冻结
 4.  配套依赖：
     - 文件操作：使用系统原生 API（os.startfile、subprocess 调用资源管理器并选中文件）
-    - 剪贴板：pyperclip
+    - 剪贴板：cs-ui 的 Clipboard 服务（文本复制；文件对象复制 / 剪切走系统原生 CF_HDROP）
     - 全局热键：pynput
     - 回收站删除：send2trash
     - 数据持久化：本地 JSON 文件存储书签与配置
@@ -103,6 +104,7 @@
 ```
 
 # TODO
+2026-12-26：彻底去除 pyperclip 依赖，文本剪贴板改走 cs-ui（flet）的 Clipboard 服务（版本 4.5.3）。根因：pyperclip 是同步 Win32 剪贴板实现，需入线程池且与 UI 栈重复；cs-ui 已导出页面级异步 `ui.Clipboard`，桌面 / Web 通用。改动：① `models/ports.py` 新增异步 `Clipboard` 端口（`set_text(text) -> str | None`，成功返回 None / 失败返回错误文案），`FileOps` 移除 `copy_paths / copy_names`；② `infra/file_ops.py` / `service/files.py` 删除文本复制与 `_copy_to_clipboard`，保留纯文件系统的 `copy_files / cut_files`（CF_HDROP 移动语义不能用 `set_files` 替代）；③ `view/app.py` 新增 `UiClipboard` 适配器并 `ui.use_ref(ui.Clipboard)` 注册到 `Services.clipboard`（必须在组件上下文构造页面级服务）；④ `viewmodel/actions.py` 的 `copy_paths / copy_names` 改为直接 `await Clipboard.set_text`（换行拼接仍在 VM，不再走线程池），未就绪或写入失败给出友好提示；⑤ `app.py` 介绍站去掉 `_copy_text`，用 `ui.Clipboard.set` + `page.run_task` 异步复制；⑥ `pyproject.toml` 删除 `pyperclip>=1.8`，`preload.py` 文档同步。验证：新增 `test_ui_baseline` 的 pyperclip 零引用守卫与 `UiClipboard` 适配器用例、`test_file_actions` 的路径 / 文件名复制成功、失败、未选中文案用例；全量 `unittest` 与 `compileall` 通过。
 2026-12-25：适配 cs-ui 1.2.0 / flet 1.2.0 正式版（按项目实际按需优化，不破业务）—— cs-ui 今日提交至 V1.2.0（flet 1.2.0 正式版基线，清理旧版本兼容与冗余设计）：输入类控件边框零散字段已弃用、键盘事件键名改为 `KeyboardKey` 枚举、`SegmentedButton.selected` 固定为 `set[str]`、`Text(spans=...)` 省略号与 `Dropdown` 尾部/弹层宽度修正、新能力（`DataTable` 滚动模式 / 柱顶数值 / `use_page_size` 等）在本项目无对应场景故不引入。改动：① 依赖基线：`pyproject.toml` 的 `cs-ui>=0.2.0` → `cs-ui>=1.2.0,<1.3`（唯一 UI 依赖，自带同系列 flet 1.2.x；退役的 cs-ui 0.2 声明已过期）；② 视图层去弃用字段：`searchbar._dropdown` 去掉 `Dropdown.border_radius`（flet 1.2 标弃用、1.3 删除；已配 `NoInputBorder` 无需圆角，改前 flet `validate` 会报弃用警告），文字样式由裸 `ui.TextStyle(size,color)` 改为 `ui.text_style("small", color=TEXT)` 保留 cs-ui 随包字族；③ 公共面收敛：`view/theme.py` 的令牌与 `current_mode()` 改从 `ui` 顶层导出导入（不再深引 `ui.core.tokens` / `ui.core.theme`），`dialogs._switch_row` 补注释说明为何用 `ui.ft.Switch`（cs-ui 同名 `Switch` 是带标签/说明的表单字段组件，`ui.ft` 是 cs-ui 1.2 的兼容门面）；④ 事件归一：`infra/ui_events.py` 新增纯函数 `normalize_key`，统一承接 flet 1.2 的 `KeyboardKey` 枚举（str 子类，值如 `"Arrow Down"`）与普通字符串键名，`to_key_stroke` 走它，业务键表无需感知枚举；`_picked_value` 保持兼容 `e.data` 列表与 `selected` 集合；⑤ 文档与 AI/开发体验：README 更新 UI 栈版本（cs-ui 1.2.0 / Flet 1.2.0）、补「UI 依赖基线（cs-ui 1.2.0 / flet 1.2.0）」一节、删掉已不存在的 `.cstate` 边车说明、修正防抖数字（150→120ms）；`app.py` 介绍站去掉已移除的 `py-ntfs-quick-index` 表述；新增 `AGENTS.md`（面向 AI 智能体/新人的命令、硬约束、改哪里、改完同步）；⑥ 回归：新增 `tests/test_ui_baseline.py`（12 例：依赖下限与 cs-ui `FLET_MIN` / `FLET_SERIES` 咬合且不直接声明 flet、包版本一致、`KeyboardKey`/字符串键名归一、`_picked_value` 集合语义、搜索栏/设置四页/对话框/结果行 230+ 控件的 flet `validate` 无弃用警告、源码 AST 禁回流弃用输入边框字段/旧 `InputBorder` 成员/直接 `import flet` 与未登记 `ui.ft` 直通）；全量 156 例通过、`compileall` 通过。版本 4.5.2。
 2026-12-21：修复 BUG「滚轮不能持续稳定响应、滚动不流畅」——实测 flet 客户端 `scroll_to(offset)` 直接 `jumpTo`、**不做边界夹紧**：越界会先跳到越界像素再由弹性物理缓慢弹回（数百 ms 内连发 on_scroll），且列表换 controls 不会自动回顶/上报视口，追加行后上报的最大范围仍是旧值或 Sliver 估算值。原实现每次滚轮都 `await scroll_to(绝对偏移)` 并阻塞事件桥、用 `on_scroll` 回写同一个累计值、按陈旧 max 夹紧 → 连发时周期性丢步、页边界卡死、越界回弹互相打架；高分辨率滚轮的小数档被四舍五入为 0 又被吞掉。修复：① `models/constants.py` 新增滚动常量（`RESULT_LIST_PAD_Y`、`WHEEL_FRAME_SEC=0.016`、`WHEEL_SETTLE_SEC=0.12`、`SCROLL_PROBE_OFFSET=0.01`），`results.py` 的 ListView padding 改用同一常量；② `SearchViewModel` 本地按「内容总高 + 2×上下内边距 − 视口高」精确算可滚动上限（文件名定高行 / 内容模式复用 `content_item_height` 前缀和；窗口缩放按「页高 − 版面占高」实时折算视口）；③ 新增单飞滚动泵 `_scroll_pump`：16ms 帧节拍把同帧内多次滚轮合并为一次 `scroll_to`，`scroll_results(delta)` 立即返回不阻塞事件桥，键盘行跳转走 `_scroll_jump` 可立即唤醒泵并取消待应用滚轮；滚动期间以目标为基准（晚到的旧 `on_scroll` 不拽回 `wheel_acc`），静止 120ms 后才切回真实位置；④ 新结果集 `_reset_scroll()` 作废旧泵 + `_reset_scroll_top()` 以 0.01px 探测滚动显式置顶并换回 `viewport`；视口未知时泵内自动探测；⑤ 触底自动加载阈值改用精确布局上限；⑥ `infra/wheel.py` 新增 `wheel_pixel_delta(rest, delta)` 累计小数余量，小数档不再丢；⑦ 顺手修 `load_more` 逐片追加把前序片重复加一遍的 BUG（每页多 100 行重复结果，翻页时额外拖慢渲染）。新增 `tests/test_scroll.py`（16 例：小数累计、精确上限/缩放折算、帧合并、旧 on_scroll 不回拽、页边界夹紧与跨页续滚、键盘跳转取消滚轮、视口探测、翻页无重复），全量 144 例通过；真索引 + 真客户端注入 210 档滚轮实测：滚动偏移严格单调/夹紧、160 档连续滚轮合并为 108 次平滑 scroll_to、穿越页边界无卡死无回弹。版本 4.5.1。
 2026-12-21：性能强化（4.5.0，索引 / 搜索 / 滚动 / 加载极速响应）+ 全量类型注解。① 索引装载：`VolumeIndex._install_columns` 按列批量构造（`array(map(...))`、`bytes.join`、前缀和偏移、分类位图单独一趟），`from_scan` 名字只编码 / 折叠一次，`from_payload` 校验列长并复用批量入口；`_build_multi_frn` 用 `Counter`，`_build_dirs` 先筛目录槽位。② 查询：`_filter_token` 用折叠名字区区间 `find/startswith` 去拷贝；`_hits_substring` 循环局部化；`_in_name_order` 阈值按库大小比例（密命中 >20% 走打表）；`_ordered_hits` 名称降序直接反序；`_dir_path` 路径压缩缓存每一级。③ 编解码：`codec.common_prefix` 大端 XOR + `bit_length`（60 万对 0.69→0.37s）；`binfmt.encode_names` / `iter_names` 与 `store` 对单字节 varint 走行内快路径（逐字节等价，测试背书）；`store.save` 倒排 fast path；`to_payload` 按列 gather + memoryview 一次拷贝。④ 引擎：单卷查询快速路径；`_fmt_dt` 按日期码 `lru_cache`。⑤ 内容索引：`ContentIndexEngine.search` 缓存未排序命中 + 排序全序（键含内容代次 / 文件名索引代次 / 当日日期），翻页与换排序只做切片；`_reset_indexes` 经 `_mark_dirty` 推代次；`ContentIndex.match` 单组 / 单词快路径；`snippets._with_lines` 线性数行号（旧实现每卡从 0 重数）。⑥ 视图模型：`state.max_ext` 移到非可观测 `Services.max_extent`（滚动帧不再触发全树通知）；滚动连发只起一个 `load_more` 任务；内容模式 `row_offset` 前缀和按引用身份缓存；⑦ 运行历史：`SqliteRunHistory` 整表计数缓存（写入同步维护；5000 行回填 10ms → <0.05ms）。⑧ 全量类型注解：34 处函数补全参数 / 返回值（bootstrap / clipboard_files / tray / win32 / wheel / tokenizer / volume / view 五个组件文件）。⑨ 测试：新增 `tests/test_performance.py`（AST 注解完整性、往返一致、查询分支、密命中打表、分页、`common_prefix` 参考对比、编码往返、行号、运行次数缓存、视图模型缓存 / 滚动不变量）与 `tests/test_content.py::ContentEngineTests.test_search_reuses_cached_hits_and_invalidates` 缓存断言；新增 `tools/bench.py` 可复算基准。实测（本机 C: 604,025 条 `.csidx`）：加载 1.69→0.85s、`encode_names` 0.81→0.39s、`to_payload` 0.43→0.34s、子串 `windows`（179k 命中）202→153ms、多词 `microsoft dll` 326→199ms、同步重查 5000 行 34.6→14.2ms；全量 128 例通过。
@@ -118,6 +120,24 @@
 2026-12-16：修复「新创建的文件无法搜索到」——①非管理员=只读模式时索引完全不跟随变更（新建文件永不出现），改为启动时自动提权重启一次 + 状态栏「只读·提权刷新」入口 + 一次性提示；②USN 节拍 800→400ms、单拍追赶预算与批量加大、启动不再阻塞追平（先发布 ready 再连续追赶）。实测常驻时新建文件 66~117ms 可见。
 2026-12-16：修复「部分文件搜不到」——NTFS 一条记录多个 `$FILE_NAME`（硬链接）时只入库了优先命名空间的那一个（如 `System32\CodeIntegrity\driversipolicy.p7b`）；改为「一条 `$FILE_NAME` 一条条目」+ 扩展记录归并基记录 + 删掉会被增量推前的 `.cstate` 游标边车。索引格式升 v2，升级后首次启动自动重建。
 2026-10-31：基于 Everything 索引加速的文件与应用搜索（2026-12-14 换掉 EveryTools → pnqi，同日再换为自研 MFT + FRN 树内核）
+
+- 应用场景：Windows+NTFS格式分区
+- 
+2026-12-14之前：基于 Everything的SDK 索引加速的文件与应用搜索
+- 需要本地安装everything，速度、使用良好
+（2026-12-14 换掉 EveryTools → pnqi，同日再换为自研 MFT + FRN 树内核）
+2026-12-14：换掉 EveryTools → py-ntfs-quick-index：MFT 全量扫描 + USN 增量更新 + SQLite 持久化索引
+- 读取 NTFS 文件系统的 MFT 主文件表做全量索引，通过 USN 变更日志做增量更新，BUT，索引文件很大，且在C盘与D盘的根目录
+2026-12-14：从零自研（AI研）核心实现：可以基于 Windows 原生 API 从零实现，核心分为 4 个模块：卷操作、MFT 解析、USN 增量监听、内存索引
+- FRN 树形二进制自研索引：完全复刻 Everything 底层逻辑：利用 NTFS 原生的 FRN（文件引用号，64 位卷内唯一 ID） 构建目录树，不存储完整路径字符串，仅保存「FRN + 父 FRN + 文件名 + 基础属性」。搜索时先匹配文件名，再通过父 FRN 递归向上拼接完整路径。
+- 豆包说该方案：
+  - 优点：体积极致、加载速度快、无第三方依赖、搜索延迟最低
+  - 缺点：需自行实现路径拼接、持久化、增量更新逻辑，开发量相对较大
+  - 笑死，deepseek主开发，根本没有缺点。
+- 2026-12-18：添加文本内容搜索：纯 Python 自研精简倒排索引 + 目录级增量监听
+
+整体流程：提出问题，让AI给出合适的解决方案，选一个最合适的，再让AI输出vibe coding的提示词，微调下再扔给deepseek
+
 搜索网页：快捷键盘：Alt+Enter
 输入前缀 b + 内容搜索并浏览器书签。
 快捷键操作：全程快捷键操作，无需触碰鼠标
@@ -143,16 +163,3 @@
 - [x] 2026-08-25：提高拖拽表头区域调整左侧列宽度的灵敏度，优化拖拽的响应性能，保持整体操作自然丝滑。
 - [x] 2026-08-25：基于sqlmodel+sqlite，增加搜索结果的运行历史/次数，增加搜索结果列：运行次数，对搜索结果行，可右键设置运行次数
 - [x] 2026-08-25：参考everything的功能，双击搜索结果行的路径列区域时，打开对应文件夹
-
-内容由AI生成
-
----
-AIGC:
-  Label: "1"
-  ContentProducer: 001191340100MA8QP9WJ5400000
-  ProduceID: 97b8e605-39ad-4e3d-8545-c4067bf37176:7699b6d9-6378-427f-9d03-97bd35c3109b
-  ReservedCode1: ""
-  ContentPropagator: 001191340100MA8QP9WJ5400000
-  PropagateID: 97b8e605-39ad-4e3d-8545-c4067bf37176:7699b6d9-6378-427f-9d03-97bd35c3109b
-  ReservedCode2: ""
----

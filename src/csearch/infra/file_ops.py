@@ -127,14 +127,6 @@ class SystemFileOps:
                 errors.append(f"{item.name}: {e}")
         return errors
 
-    def copy_paths(self, items: list[ResultItem]) -> str | None:
-        """复制完整路径到剪贴板（多选换行拼接）。返回错误信息或 None。"""
-        return self._copy_to_clipboard("\n".join(i.full_path for i in items))
-
-    def copy_names(self, items: list[ResultItem]) -> str | None:
-        """仅复制文件名到剪贴板。返回错误信息或 None。"""
-        return self._copy_to_clipboard("\n".join(i.name for i in items))
-
     def copy_files(self, items: list[ResultItem]) -> str | None:
         """复制文件对象到剪贴板（CF_HDROP）：资源管理器 Ctrl+V 粘贴出副本。"""
         return set_file_clipboard([i.full_path for i in items], cut=False, title=APP_TITLE)
@@ -270,15 +262,3 @@ class SystemFileOps:
             return int(result) > 32
         except Exception:  # noqa: BLE001
             return False
-
-    # ------------------------------------------------------------------ 内部
-    @staticmethod
-    def _copy_to_clipboard(text: str) -> str | None:
-        """写剪贴板（惰性导入 pyperclip）。返回错误信息或 None。"""
-        try:
-            import pyperclip
-
-            pyperclip.copy(text)
-            return None
-        except Exception as e:  # noqa: BLE001
-            return str(e)

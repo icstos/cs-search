@@ -1,4 +1,4 @@
-"""文件服务：编排文件系统动作，全部经线程池执行，返回结果而非触碰 UI。"""
+"""文件服务：编排文件系统动作（剪贴板文本写入由 viewmodel 直接经 Clipboard 端口完成）。"""
 
 from __future__ import annotations
 
@@ -19,12 +19,6 @@ class FileService:
 
     async def reveal_items(self, items: list[ResultItem]) -> list[str]:
         return await asyncio.to_thread(self._ops.reveal_items, items)
-
-    async def copy_paths(self, items: list[ResultItem]) -> str | None:
-        return await asyncio.to_thread(self._ops.copy_paths, items)
-
-    async def copy_names(self, items: list[ResultItem]) -> str | None:
-        return await asyncio.to_thread(self._ops.copy_names, items)
 
     async def copy_files(self, items: list[ResultItem]) -> str | None:
         """复制文件对象到剪贴板（资源管理器可粘贴副本）。"""

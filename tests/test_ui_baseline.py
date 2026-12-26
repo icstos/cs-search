@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import dataclasses
 import re
 import sys
@@ -131,6 +132,17 @@ class DependencyBaselineTests(unittest.TestCase):
     def test_package_version_matches_pyproject(self) -> None:
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(csearch_version, pyproject["project"]["version"])
+
+    def test_pyperclip_removed(self) -> None:
+        """文本剪贴板改走 cs-ui Clipboard：依赖声明与源码里都不再出现 pyperclip。"""
+        _, _, names = _cs_ui_requirement()
+        self.assertNotIn("pyperclip", names)
+        offenders: list[str] = []
+        paths = [*sorted(SOURCE_ROOT.rglob("*.py")), ROOT / "app.py"]
+        for path in paths:
+            if "pyperclip" in path.read_text(encoding="utf-8"):
+                offenders.append(str(path.relative_to(ROOT)))
+        self.assertEqual(offenders, [], f"源码仍引用 pyperclip：{offenders}")
 
 
 # ── ② 键盘事件归一 ── #
@@ -287,6 +299,35 @@ class BuiltUiDeprecationTests(unittest.TestCase):
             [],
             "用了 flet 已弃用的字段（1.3.0 会移除）：\n" + "\n".join(offenders),
         )
+
+
+class UiClipboardAdapterTests(unittest.TestCase):
+    """把 cs-ui ``Clipboard`` 服务适配成 Clipboard 端口。"""
+
+    def test_set_text_success_and_error(self) -> None:
+        from csearch.models.ports import Clipboard
+        from csearch.view.app import UiClipboard
+
+        class _Service:
+            def __init__(self, error: Exception | None = None) -> None:
+                self.error = error
+                self.texts: list[str] = []
+
+            async def set(self, value: str) -> None:
+                if self.error is not None:
+                    raise self.error
+                self.texts.append(value)
+
+        ok = _Service()
+        adapter = UiClipboard(ok)  # type: ignore[arg-type]
+        self.assertIsInstance(adapter, Clipboard)
+        self.assertIsNone(asyncio.run(adapter.set_text("C:\\a.txt")))
+        self.assertEqual(ok.texts, ["C:\\a.txt"])
+
+        broken = UiClipboard(_Service(RuntimeError("")))  # type: ignore[arg-type]
+        self.assertEqual(asyncio.run(broken.set_text("x")), "RuntimeError")
+        closed = UiClipboard(_Service(TimeoutError("超时")))  # type: ignore[arg-type]
+        self.assertEqual(asyncio.run(closed.set_text("x")), "超时")
 
 
 # ── ⑤ 源码级护栏 ── #

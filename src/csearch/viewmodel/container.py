@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from csearch.models.ports import (
+    Clipboard,
     EventBus,
     FolderPicker,
     Notifier,
@@ -50,6 +51,7 @@ class Services:
     notifier: Notifier | None = None       # 轻提示（SnackBar）
     scroll: ScrollTarget | None = None     # 结果列表滚动
     folder_picker: FolderPicker | None = None  # 系统文件夹选择框（排除列表用）
+    clipboard: Clipboard | None = None     # 系统剪贴板文本写入（复制路径 / 文件名）
 
     # ---- 跨组件一次性运行时标记 ----
     select_on_focus: bool = False  # 唤回窗口时全选搜索框内容
