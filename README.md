@@ -1,10 +1,11 @@
+
 # CSearch — 基于 NTFS 索引的极速文件搜索
 
 在 Windows 10/11 上提供本地文件搜索体验：毫秒级回显、实时索引同步、系统托盘常驻、全局热键唤起。
 **索引内核是从零自研的「FRN 树 + 纯二进制索引」**：直接读 NTFS 的 ``$MFT``、以 FRN（文件引用号）
 建目录树、USN Change Journal 做增量 —— 不依赖 Everything、py-ntfs-quick-index 或任何第三方
 搜索 SDK；唯一的第三方库是 ``dissect.ntfs``（解析 ``$BOOT`` / ``$MFT`` 的物理分布）。
-UI 栈：Python 3.12 + **cs-ui 1.2.0**（自有组件库，底层 Flet 1.2.0；`pyproject.toml` 只声明 `cs-ui>=1.2.0,<1.3`，flet 由 cs-ui 自带同系列约束）。
+UI 栈：Python 3.12 + **cs-ui 1.2.1**（自有组件库，底层 Flet 1.2.1；`pyproject.toml` 只声明 `cs-ui>=1.2.1,<1.3`，flet 由 cs-ui 自带同系列约束）。
 
 ## 快速开始
 
@@ -81,8 +82,8 @@ FRN 树：每个条目只存「FRN + 父 FRN + 名字 + 属性 + 体积 + 修改
 强调色为蓝（`ui.PRIMARY_SEEDS["blue"]`）；对话框/菜单用 `ui.AlertDialog` 与
 M3 浮层阴影，通知用 cs-ui 的 `ui.Message`（顶部居中浮动，不遮挡状态栏；系统级通报才用 `ui.Notification`）。
 
-**UI 依赖基线（cs-ui 1.2.0 / flet 1.2.0）**：`pyproject.toml` 只声明
-`cs-ui>=1.2.0,<1.3`（cs-ui 自带同系列 flet 1.2.x，不直接声明或 import flet）。
+**UI 依赖基线（cs-ui 1.2.1 / flet 1.2.1）**：`pyproject.toml` 只声明
+`cs-ui>=1.2.1,<1.3`（cs-ui 自带同系列 flet 1.2.x，不直接声明或 import flet）。
 令牌与 `current_mode()` 从 `ui` 顶层公共面导入；`ui` 同名但语义不同的控件走
 `ui.ft.X` 兼容门面（当前仅设置行的原生开关 `ui.ft.Switch`）。flet 1.2 适配口径：
 键盘事件 `KeyboardEvent.key` 是 `KeyboardKey` 枚举（str 子类、与字符串值相等，
@@ -235,6 +236,8 @@ M3 浮层阴影，通知用 cs-ui 的 `ui.Message`（顶部居中浮动，不遮
    > 等客户端 3 秒即自行结束，不会留下驻留进程；同一进程只接受一次提权请求（防连点/多开）。
 4. 文件操作：右键菜单 + 快捷键，多选批量（打开 / 定位 / 复制 / 剪切 / 复制路径 / 复制文件名 /
    删除），删除默认移入回收站（无需确认，可恢复）。其中：
+   - 「删除到回收站」用 Win32 Shell API（`SHFileOperationW` + `FOF_ALLOWUNDO`，静默无确认）
+     完成，可恢复、不依赖第三方库；
    - 「复制 / 剪切」写入系统文件剪贴板（`CF_HDROP` + `Preferred DropEffect`）：在资源管理器里
      Ctrl+V 即可粘贴副本 / 移动原文件（不是贴一行路径文本 —— 那是「复制完整路径」）；
    - 「复制完整路径 / 复制文件名」经 cs-ui 的 `Clipboard` 服务写入文本剪贴板（页面级异步服务，
@@ -306,6 +309,7 @@ src/                     src 布局：源码包根目录，安装与打包的单
     │   │   ├── snippets.py      命中片段：每处命中一张卡片（行号 + 前后文 + 命中词）
     │   │   └── engine.py        ContentEngine 门面（启动对齐 / 增量 / 落盘 / 跨卷搜索 / 命中卡片）
     │   ├── file_ops.py           系统文件操作（打开 / 定位 / 复制 / 回收站 / 管理员重启）
+    │   ├── recycle_bin.py        移入回收站（Win32 SHFileOperationW，可撤销）
     │   ├── json_store.py         配置与书签 JSON（容错读取 + 原子写入）
     │   ├── run_history.py        运行历史（SQLModel / SQLite，惰性导入）
     │   ├── win32.py              Win32 能力（修饰键 / 光标 / 多屏几何 / 窗口置前）
@@ -467,4 +471,4 @@ src 布局约定：包发现由 `pyproject.toml` 的 `[tool.setuptools.packages.
   `DriverSiPolicy.old` 就是同一条记录），每个链接路径都能单独搜到、路径各自正确；
   代价是条目数比「一文件一条」多约 3%（真机 1,166,026 条），体积增加不到 1MB。
 - 极少数未清理的僵尸记录（MFT 里 in use 但目录已删）可能出现在结果里，重新建索引即消失。
-- 删除默认移入回收站（send2trash），可恢复，无需确认。
+- 删除默认移入回收站（Win32 Shell API `SHFileOperationW`，可恢复），无需确认。

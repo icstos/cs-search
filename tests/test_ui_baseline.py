@@ -1,8 +1,8 @@
-"""UI 基线回归：cs-ui 1.2.0 / flet 1.2.0 的依赖下限与渲染期无弃用字段。
+"""UI 基线回归：cs-ui 1.2.1 / flet 1.2.1 的依赖下限与渲染期无弃用字段。
 
-对应 cs-ui 今日更新到 V1.2.0（flet 1.2.0 正式版基线、清理旧版本兼容）：
+对应 cs-ui 今日更新到 V1.2.1（flet 1.2.1 正式版基线、清理旧版本兼容）：
 
-1. **依赖基线**：``pyproject.toml`` 只声明 ``cs-ui>=1.2.0,<1.3``（cs-ui 自带同系列
+1. **依赖基线**：``pyproject.toml`` 只声明 ``cs-ui>=1.2.1,<1.3``（cs-ui 自带同系列
    flet 1.2.x），门槛与 cs-ui 自己的 ``ui.version.FLET_MIN`` / ``FLET_SERIES``
    咬合，不抄死版本号；``src/csearch/__init__.py`` 与 ``pyproject.toml`` 的版本号
    同值。
@@ -34,24 +34,24 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path and (_SRC / "csearch").exists():
     sys.path.insert(0, str(_SRC))
 
-from csearch import __version__ as csearch_version  # noqa: E402
-from csearch.infra.ui_events import normalize_key, to_key_stroke  # noqa: E402
-from csearch.models.constants import CATEGORIES  # noqa: E402
-from csearch.models.entities import MatchCard  # noqa: E402
-from csearch.view.dialogs import (  # noqa: E402
+from csearch import __version__ as csearch_version
+from csearch.infra.ui_events import normalize_key, to_key_stroke
+from csearch.models.constants import CATEGORIES
+from csearch.models.entities import MatchCard
+from csearch.view.dialogs import (
     _dialog_shell,
     _picked_value,
     _settings_shell,
 )
-from csearch.view.menu import _hint, _separator  # noqa: E402
-from csearch.view.results import (  # noqa: E402
+from csearch.view.menu import _hint, _separator
+from csearch.view.results import (
     _empty_hint,
     _match_card,
     _match_toggle,
     _table_header,
 )
-from csearch.view.searchbar import _dropdown, _search_field  # noqa: E402
-from csearch.viewmodel.state import AppState  # noqa: E402
+from csearch.view.searchbar import _dropdown, _search_field
+from csearch.viewmodel.state import AppState
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = ROOT / "src" / "csearch"
@@ -77,7 +77,7 @@ _INPUT_CONTROLS = frozenset({"TextField", "Dropdown", "Input", "SelectBox"})
 
 
 def _version_tuple(text: str) -> tuple[int, int, int]:
-    """``"1.2.0"`` / ``"1.3"`` → ``(1, 2, 0)`` / ``(1, 3, 0)``。"""
+    """``"1.2.1"`` / ``"1.3"`` → ``(1, 2, 0)`` / ``(1, 3, 0)``。"""
     parts = re.findall(r"\d+", text)[:3]
     return tuple(int(p) for p in (parts + ["0", "0", "0"])[:3])  # type: ignore[return-value]
 
@@ -87,7 +87,7 @@ def _cs_ui_requirement() -> tuple[str, dict[str, str], list[str]]:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     deps: list[str] = list(pyproject["project"]["dependencies"])
     raw = next((d for d in deps if d.strip().lower().startswith("cs-ui")), "")
-    spec = raw.strip()[len("cs-ui"):].strip()
+    spec = raw.strip()[len("cs-ui") :].strip()
     clauses = {
         op: version
         for op, version in re.findall(r"(>=|<=|==|>|<)\s*([0-9][0-9A-Za-z.\-+]*)", spec)
@@ -100,7 +100,7 @@ def _cs_ui_requirement() -> tuple[str, dict[str, str], list[str]]:
 
 
 class DependencyBaselineTests(unittest.TestCase):
-    """cs-ui 1.2.0 / flet 1.2.x 的声明与安装事实一致。"""
+    """cs-ui 1.2.1 / flet 1.2.x 的声明与安装事实一致。"""
 
     def test_cs_ui_floor_and_ceiling_match_cs_ui_supported_flet_series(self) -> None:
         from ui import __version__ as ui_version
@@ -116,7 +116,9 @@ class DependencyBaselineTests(unittest.TestCase):
         major, minor = (int(p) for p in FLET_SERIES.split(".")[:2])
         next_series = (major, minor + 1, 0)
 
-        self.assertLessEqual(lower, _version_tuple(FLET_MIN), "下限没覆盖 cs-ui 的 FLET_MIN")
+        self.assertLessEqual(
+            lower, _version_tuple(FLET_MIN), "下限没覆盖 cs-ui 的 FLET_MIN"
+        )
         self.assertEqual(upper, next_series, "上界应与 cs-ui 的 FLET_SERIES 一致")
         # 手上装的 cs-ui 必须落在声明范围内（声明的下限不能比当前还新）
         current = _version_tuple(ui_version)
@@ -143,6 +145,17 @@ class DependencyBaselineTests(unittest.TestCase):
             if "pyperclip" in path.read_text(encoding="utf-8"):
                 offenders.append(str(path.relative_to(ROOT)))
         self.assertEqual(offenders, [], f"源码仍引用 pyperclip：{offenders}")
+
+    def test_send2trash_removed(self) -> None:
+        """回收站改走 Win32 Shell API：依赖声明与源码里都不再出现第三方回收站库。"""
+        _, _, names = _cs_ui_requirement()
+        self.assertNotIn("send2trash", names)
+        offenders: list[str] = []
+        paths = [*sorted(SOURCE_ROOT.rglob("*.py")), ROOT / "app.py"]
+        for path in paths:
+            if "send2trash" in path.read_text(encoding="utf-8").lower():
+                offenders.append(str(path.relative_to(ROOT)))
+        self.assertEqual(offenders, [], f"源码仍引用 send2trash：{offenders}")
 
 
 # ── ② 键盘事件归一 ── #
@@ -178,7 +191,9 @@ class KeyboardEventNormalizationTests(unittest.TestCase):
         self.assertEqual(normalize_key("A"), "a")
         self.assertEqual(normalize_key(""), "")
         self.assertEqual(normalize_key(None), "")
-        self.assertEqual(to_key_stroke(types.SimpleNamespace(key=None, ctrl=True)).key, "")
+        self.assertEqual(
+            to_key_stroke(types.SimpleNamespace(key=None, ctrl=True)).key, ""
+        )
         self.assertTrue(to_key_stroke(types.SimpleNamespace(key="F5", ctrl=True)).ctrl)
 
 
@@ -257,7 +272,9 @@ class BuiltUiDeprecationTests(unittest.TestCase):
             _separator(),
             _hint("Ctrl+E"),
             _hint("双击路径"),
-            _dialog_shell("标题", ui.Column(controls=[ui.Text("正文")]), [ui.TextButton("取消")]),
+            _dialog_shell(
+                "标题", ui.Column(controls=[ui.Text("正文")]), [ui.TextButton("取消")]
+            ),
         ]
         # 带回选态分支的搜索框（TextSelection 分支）
         ctx.services.select_on_focus = True
@@ -384,8 +401,12 @@ class SourceContractScanTests(unittest.TestCase):
                         and chain[2] == "InputBorder"
                         and chain[3] in _LEGACY_INPUT_BORDER_MEMBERS
                     ):
-                        offenders.append(f"{path.name}:{node.lineno}: {'.'.join(chain)}")
-        self.assertEqual(offenders, [], "弃用的输入框边框写法：\n" + "\n".join(offenders))
+                        offenders.append(
+                            f"{path.name}:{node.lineno}: {'.'.join(chain)}"
+                        )
+        self.assertEqual(
+            offenders, [], "弃用的输入框边框写法：\n" + "\n".join(offenders)
+        )
 
     def test_source_never_imports_flet_directly(self) -> None:
         offenders: list[str] = []
@@ -395,12 +416,18 @@ class SourceContractScanTests(unittest.TestCase):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         if alias.name == "flet" or alias.name.startswith("flet."):
-                            offenders.append(f"{path.name}:{node.lineno}: import {alias.name}")
+                            offenders.append(
+                                f"{path.name}:{node.lineno}: import {alias.name}"
+                            )
                 elif isinstance(node, ast.ImportFrom):
                     module = node.module or ""
                     if module == "flet" or module.startswith("flet."):
-                        offenders.append(f"{path.name}:{node.lineno}: from {module} import …")
-        self.assertEqual(offenders, [], "源码不应直接依赖 flet：\n" + "\n".join(offenders))
+                        offenders.append(
+                            f"{path.name}:{node.lineno}: from {module} import …"
+                        )
+        self.assertEqual(
+            offenders, [], "源码不应直接依赖 flet：\n" + "\n".join(offenders)
+        )
 
     def test_same_name_compat_facade_is_whitelisted(self) -> None:
         """``ui.ft.X`` 只允许 dialogs.py 的 Switch（cs-ui 同名 Switch 语义不同）。"""
@@ -413,8 +440,12 @@ class SourceContractScanTests(unittest.TestCase):
                     chain = self._ui_chain(node)
                     if len(chain) == 3 and chain[:2] == ["ui", "ft"]:
                         if (path.name, chain[2]) not in allowed:
-                            offenders.append(f"{path.name}:{node.lineno}: {'.'.join(chain)}")
-        self.assertEqual(offenders, [], "未登记的 ui.ft 直通用法：\n" + "\n".join(offenders))
+                            offenders.append(
+                                f"{path.name}:{node.lineno}: {'.'.join(chain)}"
+                            )
+        self.assertEqual(
+            offenders, [], "未登记的 ui.ft 直通用法：\n" + "\n".join(offenders)
+        )
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import webbrowser
 from pathlib import Path
 
 from csearch.infra.clipboard_files import set_file_clipboard
+from csearch.infra.recycle_bin import recycle_path
 from csearch.models.constants import APP_TITLE, ELEVATED_FLAG
 from csearch.models.entities import ResultItem
 from csearch.models.filename import invalid_name_reason
@@ -206,16 +207,13 @@ class SystemFileOps:
         """删除选中项到回收站（无需确认，可恢复）。返回 (成功删除的路径, 错误信息)。"""
         deleted: list[str] = []
         errors: list[str] = []
-        try:
-            from send2trash import send2trash  # 惰性导入（约 60ms）
-        except Exception as e:  # noqa: BLE001
-            return deleted, [f"回收站组件不可用: {e}"]
         for item in items:
             try:
-                send2trash(item.full_path)
-                deleted.append(item.full_path)
+                recycle_path(item.full_path)
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{item.name}: {e}")
+            else:
+                deleted.append(item.full_path)
         return deleted, errors
 
     def open_folder(self, path: str) -> str | None:
