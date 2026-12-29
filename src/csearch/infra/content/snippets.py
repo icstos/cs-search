@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from functools import lru_cache
 
 from csearch.models.constants import CONTENT_CARD_MAX, SNIPPET_RADIUS
 from csearch.models.entities import MatchCard
@@ -72,8 +73,9 @@ def _after(text: str, end: int, radius: int) -> str:
     return _collapse(piece)
 
 
-def _pattern(words: list[str]) -> re.Pattern[str]:
-    """词条 → 正则：长词在前（同位置优先吃更长的词）；ASCII 词加词边界。"""
+@lru_cache(maxsize=64)
+def _compiled_pattern(words: tuple[str, ...]) -> re.Pattern[str]:
+    """词条元组 → 编译好的正则（LRU 缓存：一页 200 篇文档共用同一组词条）。"""
     parts: list[str] = []
     for word in sorted(words, key=len, reverse=True):
         body = re.escape(word)
@@ -81,6 +83,11 @@ def _pattern(words: list[str]) -> re.Pattern[str]:
             body = rf"(?<![A-Za-z0-9_]){body}(?![A-Za-z0-9_])"
         parts.append(body)
     return re.compile("|".join(parts), re.IGNORECASE)
+
+
+def _pattern(words: list[str]) -> re.Pattern[str]:
+    """词条 → 正则：长词在前（同位置优先吃更长的词）；ASCII 词加词边界。"""
+    return _compiled_pattern(tuple(words))
 
 
 def find_matches(
@@ -105,7 +112,7 @@ def find_matches(
     if not text or not words:
         return ()
 
-    regex = _pattern(words)
+    regex = _compiled_pattern(tuple(words))
     spans: list[list] = []  # [起点, 终点, 已占用词条集（同一处不重复收同一个词）]
     for match in regex.finditer(text):
         start, end = match.span()

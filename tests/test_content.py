@@ -559,6 +559,18 @@ class ContentEngineTests(unittest.TestCase):
         self.assertEqual(self._search("内容搜索").total, 0)  # 旧范围内的文档已随范围变更摘除
 
     # ------------------------------------------------------------------ 分页缓存
+    def test_snippet_cache_avoids_rereading_unchanged_files(self) -> None:
+        """同一页重复搜索（换排序 / 翻页 / 重查）不再重复读盘生成命中卡片。"""
+        spec = QuerySpec(keyword="python", scope="content")
+        self.engine.search(spec, "rel", True, 0, 50)  # 预热：命中集、排序、卡片缓存
+        with mock.patch.object(textio, "load_text", wraps=textio.load_text) as spy:
+            again = self.engine.search(spec, "rel", True, 0, 50)
+            by_name = self.engine.search(spec, "name", False, 0, 50)
+        self.assertEqual(again.total, 3)
+        self.assertEqual([r.name for r in by_name.rows], ["a.txt", "b.md", "c.log"])
+        self.assertTrue(all(r.matches for r in again.rows))
+        self.assertEqual(spy.call_count, 0)  # 卡片全部命中 LRU 缓存
+
     def test_search_reuses_cached_hits_and_invalidates(self) -> None:
         """同一条件翻页 / 换排序列只求一次倒排；索引代次变 → 缓存自然失效。"""
         calls = 0

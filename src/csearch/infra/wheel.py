@@ -80,6 +80,10 @@ class LowLevelWheelBridge:
         self._proc = _LOWLEVEL_HOOK_PROC(self._callback)
         self._msg = wt.MSG()
         self._wheel_rest = 0.0  # 不足 1px 的滚轮余量（仅钩子线程访问）
+        # Win32 绑定缓存（仅钩子线程初始化）：旧实现每个滚轮事件都重新查
+        # ctypes.windll.user32 / dwmapi 的属性并做一遍 ctypes 转换，回调越短越好
+        self._user32: Any = None
+        self._dwmapi: Any = None
 
     # ------------------------------------------------------------ 对外接口
     def start(self) -> bool:
@@ -114,7 +118,8 @@ class LowLevelWheelBridge:
     def _run(self) -> None:
         """安装钩子并保持消息泵：低级钩子回调只投递给安装线程的消息循环。"""
         try:
-            user32 = ctypes.windll.user32
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            self._user32 = user32
             user32.SetWindowsHookExW.argtypes = [
                 ctypes.c_int, _LOWLEVEL_HOOK_PROC, wt.HINSTANCE, wt.DWORD
             ]
@@ -124,6 +129,7 @@ class LowLevelWheelBridge:
             # 句柄类 API 显式声明指针宽度，避免 64 位下截断 HWND
             user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
             user32.FindWindowW.restype = wt.HWND
+            user32.GetForegroundWindow.argtypes = []
             user32.GetForegroundWindow.restype = wt.HWND
             user32.GetAncestor.argtypes = [wt.HWND, ctypes.c_uint]
             user32.GetAncestor.restype = wt.HWND
@@ -133,6 +139,15 @@ class LowLevelWheelBridge:
             user32.IsWindowVisible.restype = wt.BOOL
             user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
             user32.GetWindowRect.restype = wt.BOOL
+            try:
+                dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+                dwm.DwmGetWindowAttribute.argtypes = [
+                    wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD
+                ]
+                dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+                self._dwmapi = dwm
+            except Exception:  # noqa: BLE001 —— 旧系统没有 dwmapi：回退 GetWindowRect
+                self._dwmapi = None
             # 装钩子时解析一次主窗口句柄，后台滚轮零 FindWindow 放行
             self._hwnd = int(user32.FindWindowW(None, APP_TITLE) or 0)
             # 低级钩子回调位于本进程：hMod 必须传 NULL
@@ -142,7 +157,7 @@ class LowLevelWheelBridge:
         self._ready.set()
         if not self._hook:
             return
-        user32 = ctypes.windll.user32
+        user32 = self._user32
         while self._hook is not None:
             result = user32.GetMessageW(ctypes.byref(self._msg), None, 0, 0)
             if result <= 0:
@@ -166,7 +181,11 @@ class LowLevelWheelBridge:
                         return 1
             except Exception:  # noqa: BLE001
                 pass
-        return ctypes.windll.user32.CallNextHookEx(self._hook, n_code, wparam, lparam)
+        user32 = self._user32
+        if user32 is None:
+            user32 = ctypes.windll.user32
+            self._user32 = user32
+        return user32.CallNextHookEx(self._hook, n_code, wparam, lparam)
 
     def _main_hwnd(self, user32: Any) -> int:
         """主窗口句柄（缓存）：窗口重建导致缓存失效时才按标题重查。"""
@@ -194,7 +213,7 @@ class LowLevelWheelBridge:
         缩放显示器上会误判；故优先用 DwmGetWindowAttribute 取物理边界，失败回退。
         """
         try:
-            user32 = ctypes.windll.user32
+            user32 = self._user32 or ctypes.windll.user32
             hwnd = self._main_hwnd(user32)
             if not hwnd or not user32.IsWindowVisible(hwnd):
                 return False
@@ -202,9 +221,9 @@ class LowLevelWheelBridge:
             if not self._foreground_is_ours(user32, hwnd):
                 return False
             rect = wt.RECT()
+            dwm = self._dwmapi
             try:
-                dwm = ctypes.windll.dwmapi
-                if dwm.DwmGetWindowAttribute(
+                if dwm is None or dwm.DwmGetWindowAttribute(
                     hwnd, _DWMWA_EXTENDED_FRAME_BOUNDS,
                     ctypes.byref(rect), ctypes.sizeof(rect),
                 ) != 0:

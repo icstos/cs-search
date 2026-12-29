@@ -27,10 +27,25 @@ from __future__ import annotations
 import importlib
 import threading
 
-# 需要预热的重模块：按「导入图顺序」排列，避免重复触发同一棵子树
+# 需要预热的重模块：按「导入图顺序」排列，避免重复触发同一棵子树。
+# 注意 csearch.infra 是懒加载门面（包导入本身不拉子模块），所以这里显式列出
+# 启动期真正会用到的实现模块 —— 否则预热线程只导入了空壳，重依赖会挪到 boot 主线程。
 _MODULES: tuple[str, ...] = (
     "dissect.ntfs",                # MFT / NTFS 结构解析（索引内核的底层）
-    "csearch.infra",               # 基础设施层门面（ctypes / JSON / SQLite 仓储）
+    "csearch.infra.background_factory",
+    "csearch.infra.content",       # 内容索引（含 mftidx 引擎）
+    "csearch.infra.event_bus",
+    "csearch.infra.file_ops",
+    "csearch.infra.json_store",
+    "csearch.infra.mftidx.engine",
+    "csearch.infra.notifier",
+    "csearch.infra.run_history",
+    "csearch.infra.tray",
+    "csearch.infra.ui_events",
+    "csearch.infra.ui_theme",
+    "csearch.infra.ui_window",
+    "csearch.infra.wheel",
+    "csearch.infra.win32",
     "csearch.service",             # 服务层门面
     "csearch.viewmodel",           # 视图模型层门面
     "csearch.view.app",            # 界面根组件

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -172,10 +173,31 @@ def open_volume_handle(root: str) -> Iterator[int]:
         _kernel32.CloseHandle(handle)
 
 
+#: 每个线程复用的 DeviceIoControl 输出缓冲区（按字节数分桶）。
+#: 索引增量线程每 0.4s 读一次 USN，旧实现每次都 ``create_string_buffer(256KB)``
+#: （清零 + 分配 + 释放），空转时也在持续制造 256KB 垃圾；复用后同一线程只分配一次。
+_TLS = threading.local()
+
+
+def _output_buffer(out_size: int) -> ctypes.Array[ctypes.c_char]:
+    """取当前线程复用的输出缓冲区（按尺寸分桶；仅当前线程访问，无需加锁）。"""
+    buffers: dict[int, ctypes.Array[ctypes.c_char]] | None = getattr(
+        _TLS, "out_buffers", None
+    )
+    if buffers is None:
+        buffers = {}
+        _TLS.out_buffers = buffers
+    buf = buffers.get(out_size)
+    if buf is None:
+        buf = ctypes.create_string_buffer(out_size)
+        buffers[out_size] = buf
+    return buf
+
+
 def _ioctl(handle: int, code: int, inbuf: bytes, out_size: int) -> bytes:
     """调用一次 DeviceIoControl，返回输出缓冲区的前 ``returned`` 字节。"""
     in_buf = ctypes.create_string_buffer(inbuf, len(inbuf))
-    out_buf = ctypes.create_string_buffer(out_size)
+    out_buf = _output_buffer(out_size)
     returned = wintypes.DWORD(0)
     ok = _kernel32.DeviceIoControl(
         handle,
@@ -190,6 +212,7 @@ def _ioctl(handle: int, code: int, inbuf: bytes, out_size: int) -> bytes:
     if not ok:
         err = ctypes.get_last_error()
         raise UsnError(err, "DeviceIoControl 失败")
+    # 只复制本次内核实际写入的字节（空闲时通常只有 8 字节游标），不复制整个 256KB
     return out_buf.raw[: returned.value]
 
 

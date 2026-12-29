@@ -71,6 +71,11 @@ class ContentIndex:
         with self._lock:
             return list(self._docs)
 
+    def snapshot_docs(self) -> dict[int, int]:
+        """文档基线表的浅拷贝快照（整卷对齐 / 批量增量一次持锁，避免逐条加锁）。"""
+        with self._lock:
+            return dict(self._docs)
+
     def stamp_of(self, frn: int) -> int | None:
         """文档基线；未索引返回 ``None``。"""
         with self._lock:

@@ -29,6 +29,7 @@ import os
 import threading
 import time
 from array import array
+from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import replace
 
@@ -38,11 +39,13 @@ from csearch.infra.content.selector import DocumentSelector, TextDoc
 from csearch.infra.content.snippets import find_matches
 from csearch.infra.content.watcher import ChangeWatcher, Work
 from csearch.infra.mftidx.engine import MftIndexEngine, VolumeHandle, to_result_item
+from csearch.infra.thread_priority import lower_current_thread_priority
 from csearch.models.constants import (
     CONTENT_DEBOUNCE_SECONDS,
     CONTENT_FLUSH_SECONDS,
     CONTENT_INDEX_SUFFIX,
     CONTENT_MAX_FILE_MB,
+    CONTENT_READ_LIMIT,
     SNIPPET_SCAN_BYTES,
     clean_folders,
     default_index_dir,
@@ -56,8 +59,16 @@ ENGINE_VERSION = "content-index 1.0"
 
 #: 单文件体积上限的可配范围（MB）
 _MAX_FILE_MB_LIMIT = 2048
-#: 进度刷新步长（每处理这么多文档更新一次状态，避免高频 replace 状态对象）
+#: 进度刷新步长（每处理这么多文档检查一次是否该更新状态）
 _PROGRESS_STEP = 25
+#: 进度状态最小刷新间隔（秒）：进度条无需 60Hz，避免高频 replace 状态对象 + 界面重算
+_PROGRESS_MIN_INTERVAL = 0.15
+#: 内容索引后台线程的协作节拍：连续工作超过这么长时间就让出一小口气，
+#: 避免首次全量对齐 / 大批量重索引时把 CPU 与磁盘吃满、拖慢前台程序
+_INDEX_SLICE_SECONDS = 0.008
+_INDEX_BREATH_SECONDS = 0.002
+#: 命中卡片缓存条数（翻页 / 换排序 / 重复搜索同一条件时免去重复读盘 + 正则扫描）
+_SNIPPET_CACHE_SIZE = 1024
 
 
 def _clamp_file_mb(value: int) -> int:
@@ -128,6 +139,14 @@ class ContentIndexEngine:
         self._sorted_cache: dict[
             tuple, list[tuple[VolumeHandle, int, int, int]]
         ] = {}
+        #: 命中卡片 LRU 缓存：键 = (完整路径, mtime, size, 词条元组)。
+        #: 内容搜索每页最多 200 篇文档，旧实现每次翻页 / 换排序 / 重查都重新读盘
+        #: （每篇最多 128KB）并重新解码 + 正则扫描；文档没变时直接复用上次结果。
+        self._snippet_cache: OrderedDict[
+            tuple, tuple[MatchCard, ...]
+        ] = OrderedDict()
+        self._snippet_lock = threading.Lock()
+        self._last_progress_at = 0.0
         # 状态（对外只读快照；任何字段变化整体替换，便于界面值比较）
         self._building = False
         self._progress = -1.0
@@ -230,10 +249,15 @@ class ContentIndexEngine:
                 self._status = status
 
     def _set_progress(self, progress: float, text: str) -> None:
+        now = time.monotonic()
         with self._lock:
             self._building = True
             self._progress = max(0.0, min(1.0, progress))
             self._progress_text = text
+        # 进度节流：进度条不需要高频刷新，状态对象 replace + 界面订阅通知都有成本
+        if progress < 1.0 and now - self._last_progress_at < _PROGRESS_MIN_INTERVAL:
+            return
+        self._last_progress_at = now
         self._sync_status()
 
     def _end_building(self) -> None:
@@ -241,6 +265,7 @@ class ContentIndexEngine:
             self._building = False
             self._progress = -1.0
             self._progress_text = ""
+            self._last_progress_at = 0.0
         self._sync_status()
 
     def _mark_dirty(self, root: str) -> None:
@@ -264,6 +289,8 @@ class ContentIndexEngine:
 
     # ================================================================== 后台线程
     def _run(self) -> None:
+        # 后台内容索引线程降到「低于正常」：全量对齐时优先让前台程序与 UI 线程
+        lower_current_thread_priority()
         try:
             self._load_existing()
             while not self._stop.is_set():
@@ -346,6 +373,8 @@ class ContentIndexEngine:
 
     def _reset_indexes(self) -> None:
         """丢弃全部内存内容索引（重建前）。"""
+        with self._snippet_lock:
+            self._snippet_cache.clear()
         for handle in self._selector.volumes():
             with self._lock:
                 self._indexes[handle.root] = ContentIndex(handle.root, handle.index.serial)
@@ -390,6 +419,7 @@ class ContentIndexEngine:
             f"正在索引内容 0 / {total:,}" if total else "正在对齐内容索引…",
         )
         done = 0
+        slice_started = time.monotonic()
         for handle, index, pending in plans:
             for doc in pending:
                 if self._stop.is_set():
@@ -400,6 +430,9 @@ class ContentIndexEngine:
                     self._set_progress(
                         done / max(1, total), f"正在索引内容 {done:,} / {total:,}"
                     )
+                slice_started = self._breathe_if_needed(slice_started)
+                if self._stop.is_set():
+                    return
             with self._lock:
                 if epoch == self._scope_epoch:
                     self._reconciled.add(handle.root)
@@ -408,6 +441,24 @@ class ContentIndexEngine:
         with self._lock:
             self._last_align_ms = (time.perf_counter() - started) * 1000
         self._end_building()
+
+    def _breathe_if_needed(self, slice_started: float) -> float:
+        """后台索引的协作让步：连续工作超过时间片就让出极短一口气。
+
+        每篇文档处理完调用；未超过 ``_INDEX_SLICE_SECONDS`` 时只做一次单调时钟读取，
+        超过后 ``Event.wait`` 休眠 ``_INDEX_BREATH_SECONDS``（可被停止信号立即唤醒）。
+
+        Args:
+            slice_started: 本时间片开始时刻（monotonic）。
+
+        Returns:
+            下一时间片的开始时刻（让出后重置）。
+        """
+        now = time.monotonic()
+        if now - slice_started < _INDEX_SLICE_SECONDS:
+            return slice_started
+        self._stop.wait(_INDEX_BREATH_SECONDS)
+        return time.monotonic()
 
     def _plan_volume(
         self, handle: VolumeHandle, folders: tuple[str, ...]
@@ -423,20 +474,31 @@ class ContentIndexEngine:
         subtree = self._selector.subtree(handle, folders)
         candidates = self._selector.candidates(handle, folders) if subtree else []
         by_frn = {doc.frn: doc for doc in candidates}
+        stamps = index.snapshot_docs()
         removed = 0
-        for frn in index.doc_frns():
+        for frn, stamp in stamps.items():
             doc = by_frn.get(frn)
-            if doc is None or index.stamp_of(frn) != doc.stamp:
+            if doc is None or stamp != doc.stamp:
                 if index.remove(frn):
                     removed += 1
         if removed:
             self._mark_dirty(root)
-        pending = [doc for doc in candidates if index.stamp_of(doc.frn) != doc.stamp]
+        pending = [doc for doc in candidates if stamps.get(doc.frn) != doc.stamp]
         return handle, index, pending
 
     def _index_document(self, index: ContentIndex, doc: TextDoc) -> None:
-        """读一篇文档 → 分词 → 写入倒排。单文件失败（读不到 / 二进制 / 未知编码）不抛错。"""
-        loaded = textio.load_text(doc.path, self._max_bytes)
+        """读一篇文档 → 分词 → 写入倒排。单文件失败（读不到 / 二进制 / 未知编码）不抛错。
+
+        体积上限语义（与 README / 设置一致）：超过「单文件上限」的文档跳过（记无词条
+        基线，避免反复重读）；上限内的文档也只读开头 ``CONTENT_READ_LIMIT``（512KB，
+        按行截断）—— 旧实现把上限（默认 10MB）直接当读取长度，单个大文件就要吃掉
+        10MB 内存 + 整篇分词，首次对齐时容易拖慢系统。
+        """
+        if doc.size > self._max_bytes:
+            index.add(doc.frn, doc.stamp, {})
+            return
+        limit = min(self._max_bytes, CONTENT_READ_LIMIT)
+        loaded = textio.load_text(doc.path, limit)
         terms: dict[str, int] = tokenizer.tokenize(loaded[0]) if loaded is not None else {}
         index.add(doc.frn, doc.stamp, terms)
 
@@ -456,16 +518,21 @@ class ContentIndexEngine:
                 self._indexes[root] = index
         subtree = self._selector.subtree(handle, folders)
         changed = 0
+        stamps = index.snapshot_docs()
+        slice_started = time.monotonic()
         for frn in frns:
             doc = self._selector.locate(handle.index, frn, subtree) if subtree else None
             if doc is None:
                 if index.remove(frn):
                     changed += 1
                 continue
-            if index.stamp_of(frn) == doc.stamp:
+            if stamps.get(frn) == doc.stamp:
                 continue  # 只是属性变更（如被读了一次）：内容基线没变，不重读
             self._index_document(index, doc)
             changed += 1
+            slice_started = self._breathe_if_needed(slice_started)
+            if self._stop.is_set():
+                break
         if changed:
             self._mark_dirty(root)
 
@@ -608,21 +675,35 @@ class ContentIndexEngine:
             item = items[(handle.root, slot)]
             item.matched = matched_count
             item.tf = tf_sum
-            item.matches = self._matches(item.full_path, terms)
+            item.matches = self._matches(item, terms)
             out.append(item)
         return SearchOutcome(rows=out, total=total)
 
-    @staticmethod
-    def _matches(path: str, terms: list[str]) -> tuple[MatchCard, ...]:
-        """读文件开头一段，切出每处命中的卡片（读不了 / 无命中 → 空元组）。
+    def _matches(self, item: ResultItem, terms: list[str]) -> tuple[MatchCard, ...]:
+        """读文件开头一段，切出每处命中的卡片（带 LRU 缓存；读不了 / 无命中 → 空元组）。
 
         只有当前页的文档会进来（与旧版「摘要」同一次读取）：位置不存在索引里，
         查询期拿原文现切；失败只影响这一篇的卡片，不影响搜索本身。
+
+        缓存键含路径 + mtime + size + 词条：文档被修改后索引会更新 mtime/size，
+        键自然变化（内容代次变化也会让命中集重算）；未变化的文档在翻页 / 换排序列 /
+        重复搜索时直接命中缓存，不再重复读盘与正则扫描。
         """
-        loaded = textio.load_text(path, SNIPPET_SCAN_BYTES)
-        if loaded is None:
-            return ()
-        return find_matches(loaded[0], terms)
+        if not terms:
+            return ()  # 只写路径（无关键词）：无需读盘生成命中卡片
+        key = (item.full_path, item.mtime, item.size, tuple(terms))
+        with self._snippet_lock:
+            cached = self._snippet_cache.get(key)
+            if cached is not None:
+                self._snippet_cache.move_to_end(key)
+                return cached
+        loaded = textio.load_text(item.full_path, SNIPPET_SCAN_BYTES)
+        cards = find_matches(loaded[0], terms) if loaded is not None else ()
+        with self._snippet_lock:
+            self._snippet_cache[key] = cards
+            if len(self._snippet_cache) > _SNIPPET_CACHE_SIZE:
+                self._snippet_cache.popitem(last=False)
+        return cards
 
     def _collect_hits(
         self, groups: list[list[str]], spec: QuerySpec, now: float

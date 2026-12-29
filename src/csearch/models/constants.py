@@ -220,7 +220,7 @@ CHUNK_RENDER_GAP = 0.01  # 分片之间让出的秒数
 # USN 增量节拍。取 400ms：一拍的成本是「打开卷句柄 + 一次 FSCTL_READ_USN_JOURNAL」，
 # 实测约 0.5~1ms，占单核 0.2%；换来的是新建/改名/删除在半秒内可见。
 INDEX_REFRESH_TICK_MS = 400
-INDEX_STATUS_TICK_MS = 600  # 索引构建进度的轮询节拍（UI 侧）
+INDEX_STATUS_TICK_MS = 600  # 索引构建进度的轮询节拍（UI 侧；快照未变时零赋值）
 SYNC_TICK_MS = 500  # viewmodel 检查 generation 的节拍
 
 # --------------------------------------------------------------------- 文件分类

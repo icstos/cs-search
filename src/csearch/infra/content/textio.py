@@ -33,6 +33,11 @@ _BOMS: tuple[tuple[bytes, str], ...] = (
 _TEXT_CONTROLS = frozenset(b"\t\n\x0b\x0c\r\x1b")
 #: 二进制 sniff 只看文件头这么多字节
 _SNIFF_BYTES = 4096
+#: 字节 → 是否为「不可打印控制字符」的映射表（0/1）：
+#: 用 C 层 bytes.translate + count 代替逐字节 Python 循环（每个文件都要嗅探）
+_CONTROL_TABLE = bytes(
+    1 if byte < 32 and byte not in _TEXT_CONTROLS else 0 for byte in range(256)
+)
 
 
 def _looks_binary(head: bytes) -> bool:
@@ -41,11 +46,7 @@ def _looks_binary(head: bytes) -> bool:
         return False
     if b"\x00" in head:
         return True
-    bad = 0
-    for byte in head:
-        if byte < 32 and byte not in _TEXT_CONTROLS:
-            bad += 1
-    return bad * 10 > len(head)
+    return head.translate(_CONTROL_TABLE).count(1) * 10 > len(head)
 
 
 def _decode_strict(raw: bytes, codec: str, *, truncated: bool) -> str | None:

@@ -33,7 +33,7 @@ import os
 import struct
 import sys
 from array import array
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from csearch.infra.mftidx.codec import common_prefix, read_varint, write_varint
@@ -75,11 +75,12 @@ class IndexPayload:
 
 
 # --------------------------------------------------------------------- 名字编解码
-def encode_names(names: list[bytes]) -> tuple[bytes, array]:
+def encode_names(names: Sequence[bytes]) -> tuple[bytes, array]:
     """把**已排序**的名字列表前置编码成名字区段 + 块索引。
 
     Args:
-        names: 按 casefold 排序后的名字（UTF-8 字节串）。
+        names: 按 casefold 排序后的名字（UTF-8 字节串；可为惰性视图，只需
+            ``len`` + 逐下标取 ``bytes``）。
 
     Returns:
         ``(names_blob, block_off)``：前者是全部名字块，后者是每块起始字节偏移
@@ -170,7 +171,7 @@ def iter_names(payload: IndexPayload) -> Iterator[bytes]:
 
 
 # --------------------------------------------------------------------- 写盘
-def save(path: str, payload: IndexPayload, names: list[bytes]) -> int:
+def save(path: str, payload: IndexPayload, names: Sequence[bytes]) -> int:
     """把索引写成单个二进制文件（临时文件 + 原子替换）。
 
     Args:
@@ -272,10 +273,15 @@ def load(path: str) -> IndexPayload | None:
     serial, journal_id, next_usn = struct.unpack_from("<QQq", blob, 24)
     overflow = struct.unpack_from("<I", blob, 48)[0]
     secs = [struct.unpack_from("<II", blob, 56 + i * 8) for i in range(8)]
+    # 大区段走 memoryview 零拷贝切分：数组直接 frombytes 从文件缓冲区搬运，
+    # 不再先把每个区段各复制一份（旧写法峰值多占一整份索引）
+    view = memoryview(blob)
 
-    def cut(index: int) -> bytes:
+    def cut(index: int) -> memoryview:
         off, size = secs[index]
-        return blob[off : off + size]
+        if off < HEADER_SIZE or off + size > len(blob):
+            return view[0:0]
+        return view[off : off + size]
 
     if len(cut(_SEC_FRN)) != count * 4 or len(cut(_SEC_FLAGS)) != count:
         return None
@@ -287,7 +293,7 @@ def load(path: str) -> IndexPayload | None:
         journal_id=journal_id,
         next_usn=next_usn,
         entry_count=count,
-        names_blob=cut(_SEC_NAMES),
+        names_blob=bytes(cut(_SEC_NAMES)),
         block_off=_array_from(cut(_SEC_BIDX), "I"),
         frn=_array_from(cut(_SEC_FRN), "I"),
         parent=_array_from(cut(_SEC_PARENT), "I"),
@@ -300,7 +306,7 @@ def load(path: str) -> IndexPayload | None:
     return payload
 
 
-def _array_from(data: bytes, code: str) -> array:
+def _array_from(data: bytes | memoryview, code: str) -> array:
     arr = array(code)
     arr.frombytes(data)
     if sys.byteorder != "little":

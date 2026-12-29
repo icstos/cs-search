@@ -50,7 +50,7 @@ _SEC_TERMS, _SEC_TIDX, _SEC_POST, _SEC_DOCS = 0, 1, 2, 3
 _SECTIONS = 11
 
 
-def _array_from(data: bytes, code: str) -> array:
+def _array_from(data: bytes | memoryview, code: str) -> array:
     """区段字节 → 定宽数组（与 mftidx.binfmt 同一约定：小端）。"""
     arr = array(code)
     arr.frombytes(data)
@@ -124,11 +124,12 @@ def save(path: str, index: ContentIndex) -> int:
             write_varint(docs_blob, stamp >> 40)  # 日期码
             write_varint(docs_blob, stamp & ((1 << 40) - 1))  # 体积
 
-    sections: list[bytes] = [
-        bytes(terms_blob),
+    # 直接持有 bytearray / bytes（fh.write 接受缓冲区），不再为落盘额外复制一大份
+    sections: list[bytes | bytearray] = [
+        terms_blob,
         tidx.tobytes() if sys.byteorder == "little" else _swapped(tidx),
-        bytes(post_blob),
-        bytes(docs_blob),
+        post_blob,
+        docs_blob,
     ]
     offsets: list[tuple[int, int]] = []
     pos = HEADER_SIZE
@@ -182,12 +183,15 @@ def load(path: str, root: str) -> ContentIndex | None:
         "<IIII", blob, 16
     )
     serial = struct.unpack_from("<Q", blob, 32)[0]
+    # 区段用 memoryview 零拷贝切分（旧写法每个区段都复制一份 bytes，加载大索引时
+    # 峰值多占一整份文件）；解码器只做下标读取，不依赖 bytes 类型
+    view = memoryview(blob)
 
-    def cut(section: int) -> bytes:
+    def cut(section: int) -> memoryview:
         off, size = struct.unpack_from("<II", blob, 40 + section * 8)
         if off < HEADER_SIZE or off + size > len(blob):
             raise ValueError("区段越界")
-        return blob[off : off + size]
+        return view[off : off + size]
 
     try:
         terms_blob = cut(_SEC_TERMS)
@@ -212,7 +216,7 @@ def load(path: str, root: str) -> ContentIndex | None:
     return index
 
 
-def _decode_terms(blob: bytes, tidx: array, total: int) -> list[str]:
+def _decode_terms(blob: bytes | memoryview, tidx: array, total: int) -> list[str]:
     """前置编码词表 → 词条列表（按原序，即字节序）。"""
     terms: list[str] = []
     slow = _read_varint
@@ -236,14 +240,14 @@ def _decode_terms(blob: bytes, tidx: array, total: int) -> list[str]:
                 suffix_len, pos = slow(blob, pos)
             if pos + suffix_len > len(blob):
                 raise ValueError("词表区段被截断")
-            raw = prev[:shared] + blob[pos : pos + suffix_len]
+            raw = prev[:shared] + bytes(blob[pos : pos + suffix_len])
             pos += suffix_len
             prev = raw
             terms.append(raw.decode("utf-8"))
     return terms
 
 
-def _decode_docs(blob: bytes, total: int) -> dict[int, int]:
+def _decode_docs(blob: bytes | memoryview, total: int) -> dict[int, int]:
     """文档表 → ``{FRN: stamp}``。"""
     docs: dict[int, int] = {}
     pos = 0
@@ -258,7 +262,9 @@ def _decode_docs(blob: bytes, total: int) -> dict[int, int]:
     return docs
 
 
-def _decode_postings(blob: bytes, terms: list[str]) -> tuple[dict[str, array], int]:
+def _decode_postings(
+    blob: bytes | memoryview, terms: list[str]
+) -> tuple[dict[str, array], int]:
     """倒排表区段 → ``{词条: array('Q')}`` 与解出的总项数。"""
     out: dict[str, array] = {}
     pos = 0
@@ -284,7 +290,7 @@ def _decode_postings(blob: bytes, terms: list[str]) -> tuple[dict[str, array], i
     return out, total
 
 
-def _read_varint(blob: bytes, pos: int) -> tuple[int, int]:
+def _read_varint(blob: bytes | memoryview, pos: int) -> tuple[int, int]:
     """LEB128 解码（热路径：200 万倒排项逐项调 ``read_varint`` 太慢，这里内联快路）。"""
     byte = blob[pos]
     pos += 1

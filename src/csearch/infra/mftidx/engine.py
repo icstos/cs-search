@@ -27,6 +27,7 @@ from functools import lru_cache
 
 from csearch.infra.mftidx import binfmt, winvol
 from csearch.infra.mftidx.codec import code_to_seconds, filetime_to_code
+from csearch.infra.thread_priority import lower_current_thread_priority
 from csearch.infra.mftidx.mft import (
     METADATA_MAX_FRN,
     ROOT_FRN,
@@ -290,6 +291,9 @@ class IndexManager:
         self.start()
 
     def _run(self) -> None:
+        # 后台索引线程降到「低于正常」：全量建库 / 追赶积压时优先让前台程序与
+        # 本进程 UI 线程拿到 CPU（Windows 调度器按优先级分配时间片）。
+        lower_current_thread_priority()
         try:
             if not self._bootstrap():
                 return
@@ -498,8 +502,6 @@ class IndexManager:
             for runtime in self.volumes:
                 if runtime.index is None or runtime.readonly:
                     continue
-                if runtime.pending and self._caught_up(runtime):
-                    runtime.pending = False
                 try:
                     changed |= self._apply_usn(runtime)
                 except UsnError:
@@ -511,6 +513,9 @@ class IndexManager:
                         changed = True
                     continue
                 except OSError:
+                    # 卷暂时读不了（被卸载 / 设备忙）：不要因 pending 保持连续追赶
+                    # 而空转（否则每拍立即重试会把一个核吃满），回到正常节拍
+                    runtime.pending = False
                     continue
                 if runtime.pending:
                     busy = True
@@ -567,29 +572,12 @@ class IndexManager:
             runtime.readonly = True
         return True
 
-    @staticmethod
-    def _caught_up(runtime: VolumeRuntime) -> bool:
-        """启动积压是否已追平（读一次日志末尾与游标比较）。
-
-        Args:
-            runtime: 卷运行时。
-
-        Returns:
-            True 表示剩余积压已在 ``USN_PENDING_SLACK`` 以内；读日志失败也返回 True
-            （无法判断时不要无限连跑，交回正常节拍）。
-        """
-        index = runtime.index
-        if index is None:
-            return True
-        try:
-            with open_volume_handle(runtime.root) as handle:
-                live = query_journal(handle)
-        except (UsnError, OSError):
-            return True
-        return live.next_usn - index.next_usn <= USN_PENDING_SLACK
-
     def _apply_usn(self, runtime: VolumeRuntime) -> bool:
-        """读一批 USN 记录并就地更新索引；返回是否真的改动了内容。"""
+        """读一批 USN 记录并就地更新索引；返回是否真的改动了内容。
+
+        启动积压是否已追平也在**同一个卷句柄**上顺带判断（旧实现每拍先另开
+        一次句柄查日志，追赶期间每拍两次 CreateFile/DeviceIoControl；合并后只有一次）。
+        """
         index = runtime.index
         assert index is not None
         applied = 0
@@ -616,8 +604,19 @@ class IndexManager:
                 index.next_usn = next_usn
                 if len(records) < USN_BATCH:
                     break
+            if runtime.pending:
+                runtime.pending = not self._pending_behind(handle, index)
         self._notify(runtime.root, changed, rescan)
         return applied > 0
+
+    @staticmethod
+    def _pending_behind(handle: int, index: VolumeIndex) -> bool:
+        """启动积压是否仍未追平（复用已打开的卷句柄；查询失败按已追平处理）。"""
+        try:
+            live = query_journal(handle)
+        except (UsnError, OSError):
+            return False
+        return live.next_usn - index.next_usn > USN_PENDING_SLACK
 
     def _apply_records(
         self, index: VolumeIndex, records: list[UsnRecord]

@@ -297,12 +297,15 @@ class SearchViewModel:
         if not rows:
             self.state.results = []
 
+        last_chunk = len(rows) - 1
         for i in range(0, len(rows), RESULT_CHUNK):
             if self.state.seq != seq:
                 return  # 输入已变化：停止填充，由新搜索接手
             self.state.results = rows[: i + RESULT_CHUNK]
-            # 给 flet 调度器实际运行窗口完成本片渲染（sleep(0) 不够）
-            await asyncio.sleep(CHUNK_RENDER_GAP)
+            if i + RESULT_CHUNK <= last_chunk:
+                # 给 flet 调度器实际运行窗口完成本片渲染（sleep(0) 不够）；
+                # 末片之后不再白等一个间隔（首屏 200 条少 10ms 感知延迟）
+                await asyncio.sleep(CHUNK_RENDER_GAP)
         if self.state.seq != seq:
             return
         if keep_selection:
@@ -345,11 +348,13 @@ class SearchViewModel:
             # 导致重复行且一次更新多渲染百余行（实测拖慢翻页期间滚轮响应）。
             base_len = len(self.state.results)
             combined = self.state.results + outcome.rows
+            last_chunk = len(outcome.rows) - 1
             for i in range(0, len(outcome.rows), RESULT_CHUNK):
                 if self.state.seq != seq:
                     return
                 self.state.results = combined[: base_len + i + RESULT_CHUNK]
-                await asyncio.sleep(CHUNK_RENDER_GAP)
+                if i + RESULT_CHUNK <= last_chunk:
+                    await asyncio.sleep(CHUNK_RENDER_GAP)
         except Exception:  # noqa: BLE001
             pass
         finally:

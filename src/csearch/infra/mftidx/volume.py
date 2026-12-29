@@ -23,7 +23,7 @@ import re
 import threading
 from array import array
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import accumulate, islice
 from typing import Any
@@ -225,6 +225,33 @@ class _Names:
         return bytes(self._fold[start : start + self._len[slot]])
 
 
+class _OrderedNames:
+    """按名称序惰性读取名字的只读视图（落盘时用，不物化百万个 bytes 对象）。
+
+    旧实现 ``to_payload`` 会先造一个 120 万条的 ``list[bytes]``（约 120MB 峰值），
+    只为把它交给 ``encode_names`` 逐条编码；这里只快照一次名字区与索引数组，
+    ``encode_names`` 逐下标读取时再切出单个名字，内存峰值降为一份连续缓冲区。
+    """
+
+    __slots__ = ("_buf", "_off", "_len", "_order")
+
+    def __init__(
+        self, buf: bytearray, off: array, length: array, order: array
+    ) -> None:
+        self._buf = buf
+        self._off = off
+        self._len = length
+        self._order = order
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    def __getitem__(self, index: int) -> bytes:
+        slot = self._order[index]
+        start = self._off[slot]
+        return bytes(self._buf[start : start + self._len[slot]])
+
+
 class VolumeIndex:
     """单个卷的内存索引：构建 / 加载 / 查询 / 增删改 / 落盘。"""
 
@@ -263,7 +290,9 @@ class VolumeIndex:
         #: 一个 FRN 对应多个名字（硬链接）时的槽位列表：体积/时间属于「记录」，
         #: 组内任何一条被刷新，整组都要跟着变。只给真正多名字的 FRN 建列表
         #: （真机约 3%），否则 120 万条目各建一个列表会白吃 100MB。
-        self._multi_frn: dict[int, list[int]] = {}
+        #: 懒构建：首次 ``touch`` 才统计（加载 / 全量构建不在关键路径上白花 ~1s
+        #: 与一份百万级 Counter 的内存峰值；只读场景永远不会构建）。
+        self._multi_frn: dict[int, list[int]] | None = None
         #: 内容版本号：任何增删改 +1，用于失效「命中集缓存」与排序缓存
         self._version = 0
         self._match_cache: dict[tuple, array | None] = {}
@@ -409,7 +438,7 @@ class VolumeIndex:
     def from_payload(
         cls, root: str, payload: binfmt.IndexPayload, *, progress: ProgressFn | None = None
     ) -> VolumeIndex:
-        """从读盘的二进制区段还原索引（名字按块解码）。
+        """从读盘的二进制区段还原索引（名字按块流式解码）。
 
         Args:
             root: 卷根。
@@ -420,34 +449,89 @@ class VolumeIndex:
             还原好的索引。
 
         Raises:
-            ValueError: 名字区段损坏（解码越界）。
+            ValueError: 名字区段损坏（解码越界）或列长度不一致。
         """
         index = cls(root)
         index.serial = payload.serial
         index.journal_id = payload.journal_id
         index.next_usn = payload.next_usn
-        total = payload.entry_count
-        step = 100_000
-        names: list[bytes] = []
-        for pos, raw in enumerate(binfmt.iter_names(payload)):
-            names.append(raw)
-            if progress is not None and pos and pos % step == 0:
-                progress("load", pos, total, f"加载索引 {pos:,} / {total:,} 条")
-        if len(names) != total:
-            raise ValueError(f"名字区段条目数 {len(names)} 与头部 {total} 不符")
-        index._install_columns(
-            frn=array("I", payload.frn),
-            parent=array("I", payload.parent),
-            size=array("I", payload.size),
-            mtime=array("I", payload.mtime),
-            flags=bytearray(payload.flags),
-            names=names,
-            size_ext=payload.size_ext,
-        )
+        index._install_payload(payload, progress)
         index._build_dirs()
         if progress is not None:
-            progress("load", total, total, f"索引加载完成：{total:,} 条")
+            progress(
+                "load", payload.entry_count, payload.entry_count,
+                f"索引加载完成：{payload.entry_count:,} 条",
+            )
         return index
+
+    def _install_payload(
+        self, payload: binfmt.IndexPayload, progress: ProgressFn | None
+    ) -> None:
+        """从 ``payload`` 流式还原各列（改前先读：峰值内存的关键）。
+
+        旧实现先把 120 万条名字解成 ``list[bytes]``、再折叠成第二个 ``list[bytes]``，
+        两个列表各约 60MB，加上拼接后的连续区就是加载峰值的大头。这里边解码边
+        写入连续 ``bytearray`` 与偏移数组，定宽数组直接接管刚读盘的 payload 列
+        （省去 5 份整列拷贝）。
+        """
+        total = payload.entry_count
+        self._frn = payload.frn
+        self._parent = payload.parent
+        self._size = payload.size
+        self._size_ext = dict(payload.size_ext) if payload.size_ext else {}
+        self._mtime = payload.mtime
+        self._flags = payload.flags
+        if not (
+            len(self._frn) == len(self._parent) == len(self._size)
+            == len(self._mtime) == len(self._flags) == total
+        ):
+            raise ValueError("索引列长度不一致")
+
+        name = bytearray()
+        name_off = array("I")
+        name_len = array("H")
+        fold = bytearray()
+        fold_off = array("I")
+        fold_len = array("H")
+        cat = bytearray(total)
+        flags = self._flags
+        ext_bits = _EXT_BITS
+        step = 100_000
+        off_append = name_off.append
+        len_append = name_len.append
+        foff_append = fold_off.append
+        flen_append = fold_len.append
+        name_extend = name.extend
+        fold_extend = fold.extend
+        for pos, raw in enumerate(binfmt.iter_names(payload)):
+            off_append(len(name))
+            len_append(len(raw))
+            name_extend(raw)
+            folded = fold_name(raw)
+            foff_append(len(fold))
+            flen_append(len(folded))
+            fold_extend(folded)
+            if flags[pos] & FLAG_DIR:
+                cat[pos] = CAT_FOLDER
+            else:
+                dot = raw.rfind(b".")
+                if dot > 0:
+                    cat[pos] = ext_bits.get(raw[dot:].lower(), 0)
+            if progress is not None and pos and pos % step == 0:
+                progress("load", pos, total, f"加载索引 {pos:,} / {total:,} 条")
+        if len(name_len) != total:
+            raise ValueError(f"名字区段条目数 {len(name_len)} 与头部 {total} 不符")
+        self._name = name
+        self._name_off = name_off
+        self._name_len = name_len
+        self._fold = fold
+        self._fold_off = fold_off
+        self._fold_len = fold_len
+        self._cat = cat
+        self._dead = bytearray(total)
+        self._order = array("I", range(total))
+        self._dead_count = 0
+        self._multi_frn = None
 
     def _install_columns(
         self,
@@ -504,6 +588,7 @@ class VolumeIndex:
         self._dead = bytearray(count)
         self._order = array("I", range(count))
         self._dead_count = 0
+        self._multi_frn = None
 
     def _append_slot(
         self,
@@ -588,35 +673,43 @@ class VolumeIndex:
         self._dirs = dirs
         self._paths.clear()
         self._dirs_version += 1
-        self._build_multi_frn()
 
-    def _build_multi_frn(self) -> None:
-        """建立「一个 FRN 多个槽位」的映射（硬链接分组）。
+    def _ensure_multi_frn(self) -> dict[int, list[int]]:
+        """懒建立「一个 FRN 多个槽位」的映射（硬链接分组）。
 
         做法：``Counter`` 一次数出重复 FRN（C 层计数），只给重复的 FRN 建槽位列表，
-        再一遍扫槽位归组。既不用给每条记录留一个列表，又让 :meth:`touch` 能整组
-        刷新体积与时间。
+        再一遍扫槽位归组（跳过已删除槽位）。既不用给每条记录留一个列表，又让
+        :meth:`touch` 能整组刷新体积与时间。
+
+        Returns:
+            ``{FRN: [槽位, ...]}``（只含确实有多个活槽位的 FRN）。
         """
+        multi = self._multi_frn
+        if multi is not None:
+            return multi
         frn_arr = self._frn
         duplicates = {frn for frn, count in Counter(frn_arr).items() if count > 1}
-        multi: dict[int, list[int]] = {}
+        multi = {}
         if duplicates:
+            dead = self._dead
             for slot, value in enumerate(frn_arr):
-                if value in duplicates:
+                if value in duplicates and not dead[slot]:
                     multi.setdefault(value, []).append(slot)
         self._multi_frn = multi
+        return multi
 
     # ================================================================== 落盘
-    def to_payload(self) -> tuple[binfmt.IndexPayload, list[bytes]]:
+    def to_payload(self) -> tuple[binfmt.IndexPayload, Sequence[bytes]]:
         """把当前状态压成待写盘的区段（已删除槽位在这里被剔除）。
 
         Returns:
-            ``(payload, names)``：``names`` 是按名称序排列的原始名字（UTF-8）。
+            ``(payload, names)``：``names`` 是按名称序排列的原始名字惰性视图
+            （快照名字区与索引数组，不物化百万个 bytes 对象）。
         """
         with self._lock:
             order = self._order
             # 按列 gather（``map(数组.__getitem__, order)`` 在 C 层转一圈，比 Python 循环
-            # 逐个 append 快一个量级）；名字用 memoryview 一次拷贝，只复制一次。
+            # 逐个 append 快一个量级）。名字区做一次连续快照（C 层 memcpy），供锁外编码。
             payload = binfmt.IndexPayload(
                 serial=self.serial,
                 journal_id=self.journal_id,
@@ -635,12 +728,12 @@ class VolumeIndex:
                     for pos, slot in enumerate(order)
                     if slot in size_ext
                 }
-            view = memoryview(self._name)
-            off = self._name_off
-            length = self._name_len
-            names = [
-                bytes(view[off[slot] : off[slot] + length[slot]]) for slot in order
-            ]
+            names = _OrderedNames(
+                bytearray(self._name),
+                array("I", self._name_off),
+                array("H", self._name_len),
+                array("I", order),
+            )
             return payload, names
 
     def save(self, path: str) -> int:
@@ -1482,9 +1575,8 @@ class VolumeIndex:
                 _Names(self._fold, self._fold_off, self._fold_len, self._order), folded
             )
             self._order.insert(pos, slot)
-            group = self._multi_frn.get(frn)
-            if group is not None:
-                group.append(slot)
+            if self._multi_frn is not None:
+                self._multi_frn.setdefault(frn, []).append(slot)
             if self._frn_sorted is not None:
                 # FRN 查找索引已建：就地插入（同一 FRN 的多条硬链接槽位自然相邻）
                 stored_frn = self._frn[slot]
@@ -1538,7 +1630,7 @@ class VolumeIndex:
             # 体积/时间属于「记录」而不是「名字」：同一个文件的多条硬链接条目要一起
             # 刷新，否则从另一个链接路径看过去，体积会一直停在旧值。分组表只含真正
             # 多名字的 FRN，绝大多数情况下这里就是 [slot] 一条。
-            targets = self._multi_frn.get(self._frn[slot]) or (slot,)
+            targets = self._ensure_multi_frn().get(self._frn[slot]) or (slot,)
             for target in targets:
                 if size >= binfmt.SIZE_MAX:
                     self._size[target] = binfmt.SIZE_MAX
@@ -1584,9 +1676,10 @@ class VolumeIndex:
             pos += 1
         self._dead[slot] = 1
         self._dead_count += 1
-        group = self._multi_frn.get(self._frn[slot])
-        if group is not None and slot in group:
-            group.remove(slot)
+        if self._multi_frn is not None:
+            group = self._multi_frn.get(self._frn[slot])
+            if group is not None and slot in group:
+                group.remove(slot)
         self._version += 1
         self._match_cache.clear()
         frn = self._frn[slot]

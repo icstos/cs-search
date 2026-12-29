@@ -217,6 +217,16 @@ class VolumeIndexLoadTests(unittest.TestCase):
         self.assertEqual({row.size for row in hard.values()}, {777})
         self.assertEqual({row.mtime_code for row in hard.values()}, {5555})
 
+    def test_to_payload_names_are_lazy_and_in_name_order(self) -> None:
+        index = _index()
+        payload, names = index.to_payload()
+        self.assertEqual(payload.entry_count, index.count)
+        self.assertEqual(len(names), index.count)
+        expected = [
+            row.name.encode("utf-8") for row in index.rows(array("I", index._order))  # noqa: SLF001
+        ]
+        self.assertEqual(list(names), expected)
+
 
 # ===================================================================== 查询 / 分页
 class VolumeQueryTests(unittest.TestCase):
@@ -437,6 +447,48 @@ class RunHistoryCacheTests(unittest.TestCase):
 
 
 # ===================================================================== 视图模型
+class EngineStatusDedupeTests(unittest.TestCase):
+    def test_repeated_snapshot_does_not_rewrite_observable_state(self) -> None:
+        from csearch.viewmodel.session import SessionViewModel
+
+        class CountingState(SimpleNamespace):
+            writes = 0
+
+            def __setattr__(self, name: str, value: object) -> None:
+                object.__setattr__(self, name, value)
+                if name.startswith("engine_"):
+                    object.__setattr__(self, "writes", self.writes + 1)
+
+        state = CountingState(
+            engine_ok=True,
+            engine_ready=False,
+            engine_msg="",
+            engine_progress=-1.0,
+            engine_action="",
+            engine_count=0,
+            engine_readonly=False,
+        )
+        toasts: list[str] = []
+        services = SimpleNamespace(toast=toasts.append)
+        ctx = SimpleNamespace(state=state, services=services)
+        vm = SessionViewModel(ctx)  # type: ignore[arg-type]
+        status = EngineStatus(
+            available=True, ready=True, message="C: · 1 项", progress=1.0, action="", count=1
+        )
+        vm.apply_engine_status(status)
+        first = state.writes
+        self.assertGreater(first, 0)
+        vm.apply_engine_status(status)
+        self.assertEqual(state.writes, first)  # 快照未变：零赋值（observable 赋值即通知）
+        vm.apply_engine_status(
+            EngineStatus(
+                available=True, ready=True, message="C: · 2 项", progress=1.0,
+                action="", count=2,
+            )
+        )
+        self.assertGreater(state.writes, first)
+
+
 def _content_item(path: str, matches: int) -> ResultItem:
     return ResultItem(
         name=os.path.basename(path),

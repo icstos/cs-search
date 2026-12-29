@@ -51,6 +51,14 @@ class SearchService:
     async def check_status(self) -> EngineStatus:
         return await asyncio.to_thread(self._engine.check_status)
 
+    def check_status_now(self) -> EngineStatus:
+        """同步读取引擎状态快照（纯内存锁读，无 IO，供界面轮询用）。
+
+        轮询每 600ms 一次，走线程池只会平白制造一次线程切换；状态快照本身只是
+        一个不可变 dataclass 的读取。
+        """
+        return self._engine.check_status()
+
     def retry(self) -> None:
         self._engine.retry()
 

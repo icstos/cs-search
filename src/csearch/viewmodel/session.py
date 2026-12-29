@@ -99,19 +99,29 @@ class SessionViewModel:
 
     # ------------------------------------------------------------------ 索引状态
     def apply_engine_status(self, status: EngineStatus) -> None:
-        """把引擎状态快照落到 UI 状态（字段整体替换触发状态栏/结果区重绘）。
+        """把引擎状态快照落到 UI 状态（快照未变时零赋值、零重绘）。
+
+        为什么逐字段比较（改前先读）：``@ui.observable`` 的赋值**没有去重**，写一个
+        相同值也会通知订阅者重算；轮询每 600ms 无条件写 7 个字段，等于空闲时也在
+        持续驱动界面整树重算。这里只写真正变了的字段（快照未变时零赋值、零通知）。
 
         只读模式（``ready`` 且 ``action == "elevate"``）会一次性提示用户：索引能搜，
         但不跟随文件系统变更 —— 新建的文件不会出现，除非以管理员重启。
         """
-        self.state.engine_ok = status.available
-        self.state.engine_ready = status.ready
-        self.state.engine_msg = status.message
-        self.state.engine_progress = status.progress
-        self.state.engine_action = status.action
-        self.state.engine_count = status.count
-        self.state.engine_readonly = status.ready and status.action == "elevate"
-        if self.state.engine_readonly and not self._readonly_hinted:
+        state = self.state
+        readonly = status.ready and status.action == "elevate"
+        for field_name, value in (
+            ("engine_ok", status.available),
+            ("engine_ready", status.ready),
+            ("engine_msg", status.message),
+            ("engine_progress", status.progress),
+            ("engine_action", status.action),
+            ("engine_count", status.count),
+            ("engine_readonly", readonly),
+        ):
+            if getattr(state, field_name) != value:
+                setattr(state, field_name, value)
+        if readonly and not self._readonly_hinted:
             self._readonly_hinted = True
             self._s.toast("索引为只读模式：新建的文件不会自动出现，点状态栏可提权重启")
 
@@ -125,7 +135,8 @@ class SessionViewModel:
         was_ready = self.state.engine_ready
         while not self.state.quitting:
             await asyncio.sleep(INDEX_STATUS_TICK_MS / 1000)
-            status = await self._s.search.check_status()
+            # 纯内存快照读取（无 IO），不再每次轮询都往返线程池
+            status = self._s.search.check_status_now()
             self.apply_engine_status(status)
             if status.ready and not was_ready:
                 self._s.toast("索引已就绪，开始搜索")
