@@ -20,6 +20,8 @@ from csearch.models.constants import (
     CONTENT_FLUSH_SECONDS,
     CONTENT_MAX_FILE_MB,
     DEFAULT_HOTKEY,
+    DEFAULT_SCROLLBAR_MODE,
+    DEFAULT_SCROLLBAR_WIDTH,
     DEFAULT_THEME,
     THEME_MODES,
     roaming_appdata_dir,
@@ -92,6 +94,11 @@ class JsonConfigStore:
             start_hidden=bool(raw.get("start_hidden", False)),
             # 非法值（手改配置）一律退回跟随系统，不让界面卡在未知模式
             theme=theme if theme in THEME_MODES else DEFAULT_THEME,
+            # 滚动条：原始取值由 ConfigService.load 统一规范化
+            scrollbar_mode=str(raw.get("scrollbar_mode") or DEFAULT_SCROLLBAR_MODE),
+            scrollbar_width=_as_int(
+                raw.get("scrollbar_width"), DEFAULT_SCROLLBAR_WIDTH
+            ),
             # 手改成 "false"/0 都算关；缺省视为开（新用户直接拿到实时索引）
             elevate_on_start=bool(raw.get("elevate_on_start", True)),
             # 实时搜索：缺省视为开（输入即搜是默认体验）
@@ -129,6 +136,12 @@ class JsonConfigStore:
     def save_theme(self, theme: str) -> None:
         raw = _load(_CFG_PATH)
         raw["theme"] = theme
+        _save(_CFG_PATH, raw)
+
+    def save_scrollbar(self, mode: str, width: int) -> None:
+        raw = _load(_CFG_PATH)
+        raw["scrollbar_mode"] = mode
+        raw["scrollbar_width"] = width
         _save(_CFG_PATH, raw)
 
     def save_realtime_search(self, enabled: bool) -> None:

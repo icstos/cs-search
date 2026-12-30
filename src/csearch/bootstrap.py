@@ -129,28 +129,15 @@ def _build_services(page: ui.Page) -> Any:
     )
 
 
-def _apply_theme(page: ui.Page, mode: str) -> None:
-    """把 cs-ui 的主题运行时挂到页面上（一个种子色 → 整套 M3 色板）。
-
-    走 ``ui.apply_theme`` 而不是手工拼 ``ui.Theme``：滚动条（桌面端 4px、悬停才显形）、
-    弹出菜单、路由转场这些细节库里已经按桌面调好，自己写一份必然逐渐跑偏。
-
-    ``mode`` 来自配置（system / light / dark）。``system`` 时由库监听
-    ``page.platform_brightness`` 跟随系统，界面无需再关心。
-    """
-    state = ui.theme_state()
-    state.primary = ui.PRIMARY_SEEDS["blue"]
-    state.set_mode(mode)
-    ui.apply_theme(page, state)
-
-
 def _configure_page(page: ui.Page, cfg: Any) -> None:
     """全局样式（无边框紧凑桌面风）；字体走 cs-ui 的平台默认配置。"""
+    from csearch.infra.ui_theme import apply_page_theme
+
     page.title = APP_TITLE
     page.padding = 0
     page.spacing = 0
     page.bgcolor = ui.Colors.SURFACE_CONTAINER_LOWEST
-    _apply_theme(page, cfg.theme)
+    apply_page_theme(page, cfg.theme)
 
     geometry = cfg.window
     page.window.title = APP_TITLE

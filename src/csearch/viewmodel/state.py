@@ -15,6 +15,8 @@ from csearch.models.constants import (
     CONTENT_FLUSH_SECONDS,
     CONTENT_MAX_FILE_MB,
     DEFAULT_COL_WIDTHS,
+    DEFAULT_SCROLLBAR_MODE,
+    DEFAULT_SCROLLBAR_WIDTH,
 )
 from csearch.models.entities import Bookmark, ContentStatus, QuerySpec, ResultItem
 from csearch.models.enums import DialogKind, Focus, MenuKind
@@ -48,6 +50,9 @@ class AppState:
     # 明暗模式（system / light / dark）。只作为「重绘触发器 + 持久化来源」：
     # 实际生效模式由 cs-ui 的主题运行时解析（system 时跟随系统亮度）。
     theme_mode: str = "system"
+    #: 结果列表滚动条：显示方式（auto / always / hidden）与宽度档位（逻辑像素）
+    scrollbar_mode: str = DEFAULT_SCROLLBAR_MODE
+    scrollbar_width: int = DEFAULT_SCROLLBAR_WIDTH
 
     # ---- 结果 ----
     results: list[ResultItem] = field(default_factory=list)

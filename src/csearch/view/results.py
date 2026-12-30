@@ -47,6 +47,7 @@ from csearch.models.constants import (
     columns_for,
     content_cards_visible,
     content_toggle_label,
+    scrollbar_spec,
 )
 from csearch.models.entities import MatchCard, ResultItem
 from csearch.view.bookmarks import BookmarksPanel
@@ -114,6 +115,24 @@ def _mode_key() -> str:
     切主题后已有的行会停在旧模式的绿色上。
     """
     return ui.current_mode()
+
+
+def _result_scrollbar(state: AppState) -> ui.Scrollbar | None:
+    """由设置派生 ListView 的 ``scroll`` 参数（隐藏模式返回 None）。
+
+    参数表统一由 ``scrollbar_spec`` 换算；配色与边距由页面主题
+    （``ui_theme.apply_page_theme``）统一注入。
+    """
+    spec = scrollbar_spec(state.scrollbar_mode, state.scrollbar_width)
+    if not spec.visible:
+        return None
+    return ui.Scrollbar(
+        thumb_visibility=spec.thumb_visibility,
+        track_visibility=spec.track_visibility,
+        thickness=spec.thickness,
+        radius=spec.radius,
+        interactive=spec.interactive,
+    )
 
 
 def _clear_row_cache() -> None:
@@ -813,9 +832,7 @@ def Results(ctx: AppContext) -> ui.Control:
             padding=ui.Padding(0, RESULT_LIST_PAD_Y, 0, RESULT_LIST_PAD_Y),
             item_extent=ROW_HEIGHT if state.scope != "content" else None,
             build_controls_on_demand=True,  # 虚拟构建，仅渲染可视行，长列表高性能
-            scroll=ui.Scrollbar(
-                thumb_visibility=True, track_visibility=True, thickness=10
-            ),
+            scroll=_result_scrollbar(state),
             on_scroll=_on_scroll_event,
         )
 
@@ -873,5 +890,8 @@ def Results(ctx: AppContext) -> ui.Control:
             state.sort_desc,
             state.bookmarks,
             state.theme_mode,
+            # 滚动条配置变化 → 重建 ListView 的 scroll 配置（外观即时生效）
+            state.scrollbar_mode,
+            state.scrollbar_width,
         ],
     )

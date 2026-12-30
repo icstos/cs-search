@@ -21,12 +21,16 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import ui
 
-from csearch.models.constants import human_size
+from csearch.models.constants import (
+    SCROLLBAR_MODES,
+    SCROLLBAR_WIDTHS,
+    human_size,
+)
 from csearch.models.enums import DialogKind
 from csearch.view.theme import (
     ACCENT,
@@ -300,8 +304,41 @@ def _picked_value(e: Any) -> str:
     return str(first)
 
 
+def _segmented_button(
+    choices: Sequence[tuple[object, str]],
+    selected: str | int,
+    on_change: Callable[[Any], None],
+) -> ui.SegmentedButton:
+    """由 (值, 显示名) 列表构建单选分段控件（值统一转字符串）。"""
+    return ui.SegmentedButton(
+        segments=[
+            ui.Segment(value=str(value), label=label) for value, label in choices
+        ],
+        selected={str(selected)},
+        allow_empty_selection=False,
+        on_change=on_change,
+    )
+
+
+def _choice_row(
+    label: str,
+    choices: Sequence[tuple[object, str]],
+    selected: str | int,
+    on_change: Callable[[Any], None],
+) -> ui.Control:
+    """设置项一行：左标签（定宽对齐） + 右分段控件。"""
+    return ui.Row(
+        spacing=SP["2"],
+        vertical_alignment=ui.CrossAxisAlignment.CENTER,
+        controls=[
+            ui.Text(label, size=FS["small"], color=TEXT_SUB, width=60),
+            _segmented_button(choices, selected, on_change),
+        ],
+    )
+
+
 def _appearance_pane(ctx: AppContext) -> ui.Control:
-    """外观：主题三态（跟随系统 / 浅色 / 深色），选了立刻生效并落盘。"""
+    """外观：主题三态 + 结果列表滚动条（显示方式 / 宽度），选了立刻生效并落盘。"""
     state = ctx.state
     return ui.Column(
         expand=True,
@@ -317,14 +354,35 @@ def _appearance_pane(ctx: AppContext) -> ui.Control:
                     _hint(
                         "跟随系统时随 Windows 明暗模式自动切换；状态栏右下角可快速切换明暗。"
                     ),
-                    ui.SegmentedButton(
-                        segments=[
-                            ui.Segment(value=value, label=label)
-                            for value, label in _THEME_CHOICES
-                        ],
-                        selected={state.theme_mode},
-                        allow_empty_selection=False,
-                        on_change=lambda e: ctx.settings.set_theme(_picked_value(e)),
+                    _segmented_button(
+                        _THEME_CHOICES,
+                        state.theme_mode,
+                        lambda e: ctx.settings.set_theme(_picked_value(e)),
+                    ),
+                ],
+            ),
+            ui.Container(height=1, bgcolor=BORDER),
+            ui.Column(
+                spacing=SP["2"],
+                tight=True,
+                controls=[
+                    ui.Text(
+                        "结果滚动条", size=FS["body"], weight=FW["medium"], color=TEXT
+                    ),
+                    _hint(
+                        "自动：滚动或悬停时淡入；常显：始终显示；隐藏：不显示，仍可用滚轮 / 键盘滚动。"
+                    ),
+                    _choice_row(
+                        "显示方式",
+                        SCROLLBAR_MODES,
+                        state.scrollbar_mode,
+                        lambda e: ctx.settings.set_scrollbar_mode(_picked_value(e)),
+                    ),
+                    _choice_row(
+                        "宽度",
+                        SCROLLBAR_WIDTHS,
+                        state.scrollbar_width,
+                        lambda e: ctx.settings.set_scrollbar_width(_picked_value(e)),
                     ),
                 ],
             ),

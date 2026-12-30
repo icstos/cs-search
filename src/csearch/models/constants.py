@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 
 # --------------------------------------------------------------------- 应用元信息
 APP_TITLE = "CSearch - 极速文件搜索"
@@ -268,6 +269,75 @@ WHEEL_FRAME_SEC = 0.016
 WHEEL_SETTLE_SEC = 0.12
 #: 视口探测偏移（逻辑像素）：几乎不可察觉地触发一次 ``on_scroll``，换回 viewport 尺寸
 SCROLL_PROBE_OFFSET = 0.01
+#: 结果列表滚动条显示方式：(键, 显示名)。键写入 config.json 的 scrollbar_mode。
+SCROLLBAR_MODES: tuple[tuple[str, str], ...] = (
+    ("auto", "自动"),
+    ("always", "常显"),
+    ("hidden", "隐藏"),
+)
+#: 结果列表滚动条宽度档位：(逻辑像素, 显示名)。键写入 config.json 的 scrollbar_width。
+SCROLLBAR_WIDTHS: tuple[tuple[int, str], ...] = (
+    (6, "细"),
+    (10, "标准"),
+    (14, "宽"),
+)
+#: 默认：常显、标准宽度 10px（用户可在设置 → 外观里调整）。
+DEFAULT_SCROLLBAR_MODE = "always"
+DEFAULT_SCROLLBAR_WIDTH = 10
+
+
+@dataclass(frozen=True)
+class ScrollbarSpec:
+    """结果列表滚动条的解析结果（与 UI 框架无关的纯数据，便于测试与复算）。"""
+
+    visible: bool
+    thumb_visibility: bool
+    track_visibility: bool
+    thickness: float
+    radius: float
+    interactive: bool
+
+
+def normalize_scrollbar_mode(mode: object) -> str:
+    """规范化滚动条显示方式；未知值回退默认。"""
+    text = str(mode or "").strip().lower()
+    if any(key == text for key, _ in SCROLLBAR_MODES):
+        return text
+    return DEFAULT_SCROLLBAR_MODE
+
+
+def normalize_scrollbar_width(width: object) -> int:
+    """规范化滚动条宽度档位；非档位值回退默认。"""
+    try:
+        value = int(width)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_SCROLLBAR_WIDTH
+    if any(value == candidate for candidate, _ in SCROLLBAR_WIDTHS):
+        return value
+    return DEFAULT_SCROLLBAR_WIDTH
+
+
+def normalize_scrollbar(mode: object, width: object) -> tuple[str, int]:
+    """一次规范化 (显示方式, 宽度) 组合（配置加载 / 保存共用）。"""
+    return normalize_scrollbar_mode(mode), normalize_scrollbar_width(width)
+
+
+def scrollbar_spec(mode: object, width: object) -> ScrollbarSpec:
+    """(显示方式, 宽度) → ListView 的 ``scroll=Scrollbar(...)`` 参数表。
+
+    隐藏模式 ``visible=False``（视图传 ``scroll=None``）；自动模式滑块随滚动淡入
+    （轨道不常驻）；常显模式滑块与轨道都常驻；圆角取宽度一半形成胶囊滑块。
+    """
+    normalized_mode, normalized_width = normalize_scrollbar(mode, width)
+    thickness = float(normalized_width)
+    radius = thickness / 2.0
+    if normalized_mode == "hidden":
+        return ScrollbarSpec(False, False, False, thickness, radius, False)
+    if normalized_mode == "auto":
+        return ScrollbarSpec(True, False, False, thickness, radius, True)
+    return ScrollbarSpec(True, True, True, thickness, radius, True)
+
+
 HEADER_HEIGHT = 34  # 表头高度：比行高多 4px，给列标题与升降序箭头留视觉呼吸
 DEFAULT_COL_WIDTHS: dict[str, int] = {
     "name": 260,

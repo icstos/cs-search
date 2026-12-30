@@ -8,6 +8,7 @@ from csearch.models.constants import (
     DEFAULT_HOTKEY,
     clean_folders,
     is_valid_hotkey,
+    normalize_scrollbar,
 )
 from csearch.models.entities import AppConfig, WindowGeometry
 from csearch.models.ports import ConfigStore
@@ -55,6 +56,9 @@ class ConfigService:
         config.content_max_file_mb, config.content_flush_seconds = clamp_content_options(
             config.content_max_file_mb, config.content_flush_seconds
         )
+        config.scrollbar_mode, config.scrollbar_width = normalize_scrollbar(
+            config.scrollbar_mode, config.scrollbar_width
+        )
         return config
 
     def save_window(self, geometry: WindowGeometry) -> None:
@@ -65,6 +69,12 @@ class ConfigService:
 
     def save_theme(self, theme: str) -> None:
         self._store.save_theme(theme)
+
+    def save_scrollbar(self, mode: str, width: int) -> tuple[str, int]:
+        """保存结果列表滚动条设置（规范化后落盘），返回生效的 (显示方式, 宽度)。"""
+        normalized_mode, normalized_width = normalize_scrollbar(mode, width)
+        self._store.save_scrollbar(normalized_mode, normalized_width)
+        return normalized_mode, normalized_width
 
     def save_realtime_search(self, enabled: bool) -> None:
         self._store.save_realtime_search(enabled)

@@ -52,6 +52,8 @@ class SessionViewModel:
         self.state.engine_version = self._s.search.version
         self.state.bookmarks = self._s.bookmarks.load()
         self.state.theme_mode = config.theme
+        self.state.scrollbar_mode = config.scrollbar_mode
+        self.state.scrollbar_width = config.scrollbar_width
         # 设置项从配置回填：实时搜索开关与排除列表（排除列表进 QuerySpec → 内核过滤）
         self.state.realtime_search = config.realtime_search
         self.state.exclude_folders = list(config.exclude_folders)

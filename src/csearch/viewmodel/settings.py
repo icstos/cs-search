@@ -18,6 +18,7 @@ from csearch.models.constants import (
     is_valid_hotkey,
     is_volume_root,
     normalize_folder_path,
+    normalize_scrollbar,
 )
 from csearch.models.enums import DialogKind
 
@@ -69,6 +70,29 @@ class SettingsViewModel:
         """
         target = "light" if self._s.theme.mode() == "dark" else "dark"
         self.set_theme(target)
+
+    # ------------------------------------------------------------------ 结果滚动条
+    def set_scrollbar_mode(self, mode: str) -> None:
+        """切换结果列表滚动条的显示方式（自动 / 常显 / 隐藏），立即生效并落盘。"""
+        self._apply_scrollbar(mode, self.state.scrollbar_width)
+
+    def set_scrollbar_width(self, width: int | str) -> None:
+        """切换结果列表滚动条的宽度档位（接受界面字符串或整数档位）。"""
+        self._apply_scrollbar(self.state.scrollbar_mode, width)
+
+    def _apply_scrollbar(self, mode: object, width: object) -> None:
+        """规范化 → 去重 → 落盘并回写状态（两项成对保存，避免丢失另一项）。"""
+        normalized_mode, normalized_width = normalize_scrollbar(mode, width)
+        if (normalized_mode, normalized_width) == (
+            self.state.scrollbar_mode,
+            self.state.scrollbar_width,
+        ):
+            return
+        saved_mode, saved_width = self._s.config.save_scrollbar(
+            normalized_mode, normalized_width
+        )
+        self.state.scrollbar_mode = saved_mode
+        self.state.scrollbar_width = saved_width
 
     # ------------------------------------------------------------------ 自定义大小区间
     def confirm_size(self) -> None:

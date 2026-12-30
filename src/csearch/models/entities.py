@@ -9,6 +9,8 @@ from typing import Any
 from csearch.models.constants import (
     CONTENT_FLUSH_SECONDS,
     CONTENT_MAX_FILE_MB,
+    DEFAULT_SCROLLBAR_MODE,
+    DEFAULT_SCROLLBAR_WIDTH,
 )
 from csearch.models.enums import WindowEventKind
 
@@ -159,6 +161,9 @@ class AppConfig:
     hotkey: str
     start_hidden: bool = False
     theme: str = "system"  # system / light / dark
+    #: 结果列表滚动条：显示方式（auto / always / hidden）与宽度档位（逻辑像素）
+    scrollbar_mode: str = DEFAULT_SCROLLBAR_MODE
+    scrollbar_width: int = DEFAULT_SCROLLBAR_WIDTH
     #: 非管理员启动时是否自动以管理员身份重启。
     #:
     #: 为什么默认开（改前先读）：读取 ``$MFT`` / USN 日志需要卷句柄，非管理员拿不到，
