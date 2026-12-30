@@ -179,7 +179,10 @@ class VolumeIndexLoadTests(unittest.TestCase):
         self.assertEqual(loaded.serial, 9)
         self.assertEqual(loaded.journal_id, 3)
         self.assertEqual(loaded.next_usn, 321)
-        self.assertEqual(loaded._cat, built._cat)  # noqa: SLF001
+        # 分类位图懒构建：刚加载 / 刚构建完都是 None，首次分类过滤时才生成
+        self.assertIsNone(loaded._cat)  # noqa: SLF001
+        cat = loaded._category_column()  # noqa: SLF001
+        self.assertEqual(cat, built._category_column())  # noqa: SLF001
         self.assertEqual(loaded._flags, built._flags)  # noqa: SLF001
         slots = array("I", range(built.count))
         self.assertEqual(loaded.rows(slots), built.rows(slots))
@@ -188,11 +191,40 @@ class VolumeIndexLoadTests(unittest.TestCase):
         self.assertEqual(data.size, binfmt.SIZE_MAX + 50)
         # 分类位图：目录 = folder，xlsx = doc，bin = 无分类
         by_name = {row.name: slot for slot, row in enumerate(loaded.rows(slots))}
-        self.assertEqual(loaded._cat[by_name["Alpha"]], CAT_FOLDER)  # noqa: SLF001
-        self.assertTrue(
-            loaded._cat[by_name["nested_report.xlsx"]] & CATEGORY_BITS["doc"]  # noqa: SLF001
-        )
-        self.assertEqual(loaded._cat[by_name["data.bin"]], 0)  # noqa: SLF001
+        self.assertEqual(cat[by_name["Alpha"]], CAT_FOLDER)
+        self.assertTrue(cat[by_name["nested_report.xlsx"]] & CATEGORY_BITS["doc"])
+        self.assertEqual(cat[by_name["data.bin"]], 0)
+        # 懒构建前新增的槽位也要能同步进分类列（追加时维护，列长始终与 flags 一致）
+        loaded.add(9999, 100, "later.XLSX", is_dir=False, size=1, mtime_code=1)
+        cat = loaded._category_column()  # noqa: SLF001
+        self.assertEqual(len(cat), len(loaded._flags))  # noqa: SLF001
+        self.assertTrue(cat[loaded.count - 1] & CATEGORY_BITS["doc"])
+
+    def test_load_fold_column_handles_casefold_length_change(self) -> None:
+        """名字含「casefold 后字节数变化」的字符（ﬁ → fi）时，整块折叠回退逐条重建。"""
+        scan = MftScan()
+        for i, name in enumerate(["ﬁle.txt", "normal.txt", "中文名字.TXT", "ßeta.md"]):
+            scan.names.append(name)
+            scan.frn.append(1000 + i)
+            scan.parent.append(ROOT_FRN)
+            scan.size.append(0)
+            scan.mtime.append(1)
+            scan.flags.append(0)
+        built = VolumeIndex.from_scan(_ROOT, scan, serial=1, journal_id=1, next_usn=0)
+        tmp = tempfile.mkdtemp(prefix="cs_perf_fold_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "C_fold.csidx")
+        built.save(path)
+        payload = binfmt.load(path)
+        assert payload is not None
+        loaded = VolumeIndex.from_payload(_ROOT, payload)
+        for attr in ("_name", "_fold", "_name_off", "_name_len", "_fold_off", "_fold_len"):  # noqa: SLF001
+            self.assertEqual(getattr(loaded, attr), getattr(built, attr), attr)
+        # 折叠名修正后仍能按 casefold 搜到（ﬁ → fi、非 ASCII 中文）
+        for needle, expected in (("file.txt", "ﬁle.txt"), ("中文", "中文名字.TXT"), ("ßeta", "ßeta.md")):
+            hits = loaded.match(_spec(needle), 0)
+            assert hits is not None
+            self.assertEqual(_names(loaded, hits), [expected], needle)
 
     def test_path_compression_caches_every_level(self) -> None:
         index = _index()
@@ -287,6 +319,54 @@ class VolumeQueryTests(unittest.TestCase):
         assert hits is not None
         self.assertGreater(len(hits) * 5, len(index._order))  # noqa: SLF001
         self.assertEqual(_names(index, hits), [f"x-match-{i:02d}.txt" for i in range(40)])
+
+    def test_substring_hint_scan_matches_brute_force_with_dead_slots(self) -> None:
+        """密集子串：窗口提示二分（_SLOT_HINT）与删除端口径均与暴力参考逐条一致。"""
+        scan = MftScan()
+
+        def add(frn: int, name: str) -> None:
+            scan.names.append(name)
+            scan.frn.append(frn)
+            scan.parent.append(ROOT_FRN)
+            scan.size.append(0)
+            scan.mtime.append(1)
+            scan.flags.append(0)
+
+        for i in range(120):
+            add(1000 + i, f"needle-{i:03d}-needle.txt")  # 名字里出现两次
+        for i in range(60):
+            add(3000 + i, f"other-{i:03d}.txt")
+        # 跨名字边界的假命中：「abcde」+「fghij」拼成 blob 里的 “abcdefghij”，
+        # 搜索 “ef” 只有跨边界那一种出现方式 — 必须不命中。
+        add(4000, "abcde")
+        add(4001, "fghij")
+        index = VolumeIndex.from_scan(_ROOT, scan, serial=1, journal_id=1, next_usn=0)
+        # 删掉一部分（制造 dead 槽位）：命中集仍要只含活条目、且保持名称序
+        for i in range(0, 120, 3):
+            self.assertTrue(index.remove(ROOT_FRN, f"needle-{i:03d}-needle.txt"))
+        alive = index.rows(index._order)  # noqa: SLF001 —— 名称序的活条目
+        for needle in ("needle", "ef", "n"):
+            hits = index.match(_spec(needle), self.now)
+            assert hits is not None
+            got = [row.name for row in index.rows(hits)]
+            self.assertEqual(got, [row.name for row in alive if needle in row.name], needle)
+            self.assertEqual(len(got), len(set(got)), needle)
+        self.assertEqual(len(index.match(_spec("n"), self.now) or ()), 80)  # 密集 → 走打表
+
+    def test_prefix_fast_path_filters_dead_and_dense_order_is_stable(self) -> None:
+        hits = self.index.match(_spec("read*"), self.now)
+        assert hits is not None
+        self.assertEqual(_names(self.index, hits), ["README.md", "readme.txt"])
+        self.assertTrue(self.index.remove(110, "README.md"))
+        hits = self.index.match(_spec("read*"), self.now)
+        assert hits is not None
+        self.assertEqual(_names(self.index, hits), ["readme.txt"])
+        # 稀疏 / 密集两条整理路径（排序 vs 掩码扫）对同一集合结果一致
+        slots = array("I", reversed(self.index._order))  # noqa: SLF001
+        self.assertEqual(
+            list(self.index._in_name_order(slots)),  # noqa: SLF001
+            list(self.index._order),  # noqa: SLF001
+        )
 
     def test_page_orders_and_slices(self) -> None:
         hits = self.index.match(_spec("read*"), self.now)

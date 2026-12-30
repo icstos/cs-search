@@ -198,10 +198,10 @@ class UsnApplyTests(unittest.TestCase):
     def test_removing_stale_dir_slot_keeps_new_dir_mapping(self) -> None:
         self.index.add(200, ROOT_FRN, "old", is_dir=True, size=0, mtime_code=0)
         self.index.add(200, 100, "new", is_dir=True, size=0, mtime_code=0)
-        self.assertEqual(self.index._dirs.get(200), (100, "new"))  # noqa: SLF001
-        self.assertTrue(self.index.remove(ROOT_FRN, "old"))
-        self.assertEqual(self.index._dirs.get(200), (100, "new"))  # noqa: SLF001
         self.assertEqual(self.index.dir_path(200), "C:\\projects\\new")
+        self.assertTrue(self.index.remove(ROOT_FRN, "old"))
+        self.assertEqual(self.index.dir_path(200), "C:\\projects\\new")
+        self.assertEqual(self.index._dirs.get(200), self.index._find_slot(100, b"new"))  # noqa: SLF001
 
 
 if __name__ == "__main__":

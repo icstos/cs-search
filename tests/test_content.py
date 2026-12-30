@@ -281,8 +281,31 @@ class IndexStoreTests(unittest.TestCase):
         self.assertEqual(loaded.posting_count, index.posting_count)
         self.assertEqual(loaded.match([["alpha", "内容"]]), expected_and)
         self.assertEqual(loaded.stamp_of(200), make_stamp(2000, 22))
-        loaded.remove(200)  # 文档→词条 由倒排表反推，加载后仍可删
+        loaded.remove(200)  # 文档→词条 由倒排表反推（懒构建），加载后仍可删
         self.assertIsNone(loaded.stamp_of(200))
+
+    def test_loaded_index_doc_terms_are_lazy_but_add_remove_stay_consistent(self) -> None:
+        """加载后「文档→词条」表是懒构建的：只读不建；首次增删后倒排表仍然一致。"""
+        index = self._sample()
+        path = os.path.join(self.tmp, "C_0000000000001234.csctx")
+        store.save(path, index)
+        loaded = store.load(path, "C:\\")
+        assert loaded is not None
+        self.assertFalse(loaded._doc_terms_complete)  # noqa: SLF001
+        self.assertEqual(loaded._doc_terms, {})  # noqa: SLF001
+        # 只读查询不会触发构建
+        self.assertEqual(loaded.match([["alpha"]]), {100: (1, 1), 200: (1, 1)})
+        self.assertFalse(loaded._doc_terms_complete)  # noqa: SLF001
+        # 新增文档不触发整表构建（只记这一条）；删旧文档时才一次建全
+        loaded.add(400, make_stamp(4000, 44), tokenizer.tokenize("alpha delta"))
+        self.assertFalse(loaded._doc_terms_complete)  # noqa: SLF001
+        self.assertTrue(loaded.remove(100))
+        self.assertTrue(loaded._doc_terms_complete)  # noqa: SLF001
+        self.assertEqual(loaded.match([["alpha"]]), {200: (1, 1), 400: (1, 1)})
+        self.assertEqual(loaded.match([["alpha", "delta"]]), {400: (2, 2)})
+        self.assertTrue(loaded.remove(400))
+        self.assertEqual(loaded.posting_count, 3)  # 只剩 200 的 3 项（alpha / gamma / 内容）
+        self.assertIsNone(loaded.stamp_of(100))
 
     def test_corrupted_or_missing_returns_none(self) -> None:
         path = os.path.join(self.tmp, "C_0000000000001234.csctx")

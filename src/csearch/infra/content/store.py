@@ -106,10 +106,14 @@ def save(path: str, index: ContentIndex) -> int:
             for packed in arr:
                 frn = packed >> FRN_SHIFT
                 # FRN 增量 << 4 | 词频（≤15）：一个倒排项就一个 varint。
-                # 增量很小时单字节（<0x80）走行内快路径，避免逐项函数调用。
+                # 行内快路：单字节（<0x80）与双字节（<0x4000）直接拼字节，不调函数；
+                # 值编码仍是标准 LEB128（与 write_varint 逐字节一致）。
                 value = ((frn - last) << 4) | (packed & 0x0F)
                 if value < 0x80:
                     post_append(value)
+                elif value < 0x4000:
+                    post_append((value & 0x7F) | 0x80)
+                    post_append(value >> 7)
                 else:
                     write_varint(post_blob, value)
                 last = frn
@@ -265,23 +269,53 @@ def _decode_docs(blob: bytes | memoryview, total: int) -> dict[int, int]:
 def _decode_postings(
     blob: bytes | memoryview, terms: list[str]
 ) -> tuple[dict[str, array], int]:
-    """倒排表区段 → ``{词条: array('Q')}`` 与解出的总项数。"""
+    """倒排表区段 → ``{词条: array('Q')}`` 与解出的总项数。
+
+    解 varint 直写在循环里（此处是全文件最大热路径：几十万到几百万倒排项）：
+    单字节值一条下标 + 比较就解完，不再逐项调函数；截断由 ``blob[pos]`` 自然抛
+    ``IndexError``（由 :func:`load` 统一转成「索引作废」）。
+    """
     out: dict[str, array] = {}
     pos = 0
     total = 0
-    size = len(blob)
-    slow = _read_varint
     for term in terms:
-        if pos >= size:
-            raise IndexError("倒排表区段被截断")
-        count, pos = slow(blob, pos)
+        # 词条项数（varint）
+        byte = blob[pos]
+        pos += 1
+        if byte < 0x80:
+            count = byte
+        else:
+            count = byte & 0x7F
+            shift = 7
+            while True:
+                byte = blob[pos]
+                pos += 1
+                count |= (byte & 0x7F) << shift
+                if byte < 0x80:
+                    break
+                shift += 7
+                if shift > 63:
+                    raise ValueError("varint 过长（>63 位），索引文件可能损坏")
         arr = array("Q")
         append = arr.append
         last = 0
         for _ in range(count):
-            if pos >= size:
-                raise IndexError("倒排表区段被截断")
-            value, pos = slow(blob, pos)
+            byte = blob[pos]
+            pos += 1
+            if byte < 0x80:
+                value = byte
+            else:
+                value = byte & 0x7F
+                shift = 7
+                while True:
+                    byte = blob[pos]
+                    pos += 1
+                    value |= (byte & 0x7F) << shift
+                    if byte < 0x80:
+                        break
+                    shift += 7
+                    if shift > 63:
+                        raise ValueError("varint 过长（>63 位），索引文件可能损坏")
             last += value >> 4
             append((last << FRN_SHIFT) | (value & 0x0F))
         total += count

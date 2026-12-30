@@ -8,8 +8,8 @@
   一百万个偏移」的坑。
 * **名称序** 单独一个 ``_order`` 数组（槽位号，按 casefold 后的名字排序）：前缀/精确
   搜索直接在它上面 ``bisect``；翻页按名称序就是顺序取。
-* **完全不存在完整路径**：路径由「父 FRN → ``_dirs`` 字典」逐级上溯实时拼出来，
-  只对真正要显示的那一页（200 条）计算，1.2M 条目也不会为路径花一个字节。
+* **完全不存在完整路径**：路径由「父 FRN → ``_dirs``（目录 FRN → 槽位）」逐级上溯
+  实时拼出来，只对真正要显示的那一页（200 条）计算，1.2M 条目也不会为路径花一个字节。
 
 并发：后台增量线程与查询线程共享同一份数据，所有读写都在 ``_lock`` 下进行
 （查询是纯内存操作，持锁时间 1~20ms 量级）。
@@ -25,7 +25,7 @@ from array import array
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, islice
+from itertools import accumulate, islice, repeat
 from typing import Any
 
 from csearch.infra.mftidx import binfmt
@@ -39,6 +39,13 @@ from csearch.models.entities import QuerySpec
 CATEGORY_BITS: dict[str, int] = {
     name: 1 << i for i, name in enumerate(k for k in CATEGORY_EXTS if k != "folder")
 }
+#: 子串命中 → 槽位号时二分搜索的窗口提示（从上一处命中往后看这么多槽位）：
+#: 密集命中（同名区里相邻命中只隔几槽）只需要 log2(4) 次比较，而不是 log2(全库)。
+_SLOT_HINT = 4
+#: 整块折叠名时找「含非 ASCII 字节的名字」：先按 64KB 分块 isascii（C 层极快），
+#: 只对非 ASCII 块跑正则定位字节偏移（全量正则扫 28MB 要 100ms，分块只要 ~11ms）
+_NON_ASCII = re.compile(rb"[\x80-\xff]")
+_FOLD_SCAN_CHUNK = 1 << 16
 CAT_FOLDER = 0x80
 CAT_ALL = 0xFF
 
@@ -187,18 +194,71 @@ def _starts(items: list[bytes]) -> array:
     return array("I", islice(accumulate(map(len, items), initial=0), len(items)))
 
 
-def _category_column(names: list[bytes], flags: bytearray) -> bytearray:
-    """每条目的分类位图列（目录记 ``CAT_FOLDER``，文件查扩展名表，不逐条解码）。"""
-    out = bytearray(len(names))
-    ext_bits = _EXT_BITS
-    for slot, raw in enumerate(names):
-        if flags[slot] & FLAG_DIR:
-            out[slot] = CAT_FOLDER
+def _fold_columns(
+    name: bytearray, name_off: array, name_len: array
+) -> tuple[bytearray, array, array]:
+    """由名字区段整块生成折叠名列（fold / fold_off / fold_len）。
+
+    为什么这样做（改前先读）：ASCII 名字的折叠就是小写化（``bytes.lower`` 在 C 层
+    整块跑 28MB 仅 18ms）——旧写法逐名字 ``isascii + lower`` 调 60 万次要 ~350ms。
+    所以先整块 lower、偏移/长度直接拷贝，再只对「含 ≥0x80 字节的名字」逐个 casefold
+    修正（用 ``isascii`` 按 64KB 分块扫，非 ASCII 名字按折叠序聚集，只需正则扫少数块；
+    真机 60 万条里仅几百个）。只有遇到「casefold 后字节数变化」的极少数名字
+    （如连字 ﬁ → fi）才退回逐条重建。
+
+    Args:
+        name: 原始名字区段（按槽位追加的 UTF-8 字节）。
+        name_off: 名字起始偏移（每槽位一项）。
+        name_len: 名字长度（每槽位一项）。
+
+    Returns:
+        ``(fold, fold_off, fold_len)``：与槽位一一对应的折叠名区段与索引。
+    """
+    fold = name.lower()
+    fold_off = array("I", name_off)
+    fold_len = array("H", name_len)
+    if name.isascii():
+        return fold, fold_off, fold_len
+
+    bisect_right = bisect.bisect_right
+    total_len = len(name)
+    slots: dict[int, None] = {}
+    last_slot = -1
+    last_end = 0
+    for start in range(0, total_len, _FOLD_SCAN_CHUNK):
+        end = min(start + _FOLD_SCAN_CHUNK, total_len)
+        if name[start:end].isascii():
             continue
-        dot = raw.rfind(b".")
-        if dot > 0:
-            out[slot] = ext_bits.get(raw[dot:].lower(), 0)
-    return out
+        for match in _NON_ASCII.finditer(name, start, end):
+            pos = match.start()
+            if pos < last_end:
+                continue  # 同一个名字里的下一个非 ASCII 字节：已经登记过
+            last_slot = bisect_right(name_off, pos) - 1
+            last_end = name_off[last_slot] + name_len[last_slot]
+            slots[last_slot] = None
+    for slot in slots:
+        start = name_off[slot]
+        end = start + name_len[slot]
+        folded = fold_name(name[start:end])
+        if len(folded) != name_len[slot]:
+            break
+        fold[start:end] = folded
+    else:
+        return fold, fold_off, fold_len
+    # 慢路（极罕见：某个非 ASCII 名字 casefold 后字节数变了）：逐条重建整列
+    fold = bytearray()
+    fold_off = array("I")
+    fold_len = array("H")
+    foff_append = fold_off.append
+    flen_append = fold_len.append
+    fold_extend = fold.extend
+    for slot in range(len(name_len)):
+        start = name_off[slot]
+        folded = fold_name(name[start : start + name_len[slot]])
+        foff_append(len(fold))
+        flen_append(len(folded))
+        fold_extend(folded)
+    return fold, fold_off, fold_len
 
 
 class _Names:
@@ -273,7 +333,9 @@ class VolumeIndex:
         self._size_ext: dict[int, int] = {}
         self._mtime = array("I")
         self._flags = bytearray()
-        self._cat = bytearray()
+        #: 分类位图列：**懒构建**（``None`` = 尚未构建）。加载 60 万条目时逐条 rfind
+        #: 要 ~110ms，而多数查询根本不用分类过滤 —— 第一次真用到时再算。
+        self._cat: bytearray | None = bytearray()
         self._dead = bytearray()
         self._name = bytearray()
         self._name_off = array("I")
@@ -283,7 +345,9 @@ class VolumeIndex:
         self._fold_len = array("H")
         # ---- 名称序 + 目录树
         self._order = array("I")
-        self._dirs: dict[int, tuple[int, str]] = {}
+        #: 目录 FRN → 槽位（唯一的目录表：父 FRN 在 ``_parent[slot]``、名字在
+        #: ``_name`` 区段里，不另存一份字符串 —— 真机 15 万目录省下 ~15MB 与 60ms 解码）
+        self._dirs: dict[int, int] = {}
         self._paths: dict[int, str] = {}
         self._perm: dict[tuple[str, bool], array] = {}
         self._dead_count = 0
@@ -381,25 +445,37 @@ class VolumeIndex:
         # 名字只编码一次、只折叠一次：排序键与入库共用（旧实现先折一次、写入时再编码
         # 再折叠一次，等于把最贵的两步各白做一遍）。
         raw_names = [name.encode("utf-8", "replace") for name in scan.names]
-        folds_all = [fold_name(raw) for raw in raw_names]
+        folds_all = list(map(fold_name, raw_names))
         order = sorted(range(total), key=folds_all.__getitem__)
 
         # 去重：同一「父目录 + 折叠名字」只能有一条（MFT 里理论上不会重复，但多硬链接
-        # 的名字可能被基记录与扩展记录各报一次）。排序后重复项必然相邻，一遍扫掉。
+        # 的名字可能被基记录与扩展记录各报一次）。排序后同折叠名的项必然相邻；绝大多数
+        # 名字组只有 1 条，所以只在组内真出现第 2 条时才建 set（200k 条省 ~25ms）。
         par = scan.parent
         unique: array = array("I")
+        add_unique = unique.append
         group_fold: bytes | None = None
-        seen_parents: set[int] = set()
+        first_parent = -1
+        seen_parents: set[int] | None = None
         for src in order:
             folded = folds_all[src]
+            parent = par[src]
             if folded != group_fold:
                 group_fold = folded
-                seen_parents.clear()
-            parent = par[src]
+                first_parent = parent
+                seen_parents = None
+                add_unique(src)
+                continue
+            if seen_parents is None:
+                if parent == first_parent:
+                    continue  # 同组同父：重复项，跳过
+                seen_parents = {first_parent, parent}
+                add_unique(src)
+                continue
             if parent in seen_parents:
                 continue
             seen_parents.add(parent)
-            unique.append(src)
+            add_unique(src)
         total = len(unique)
 
         if progress is not None:
@@ -490,48 +566,56 @@ class VolumeIndex:
         name = bytearray()
         name_off = array("I")
         name_len = array("H")
-        fold = bytearray()
-        fold_off = array("I")
-        fold_len = array("H")
-        cat = bytearray(total)
-        flags = self._flags
-        ext_bits = _EXT_BITS
         step = 100_000
         off_append = name_off.append
         len_append = name_len.append
-        foff_append = fold_off.append
-        flen_append = fold_len.append
         name_extend = name.extend
-        fold_extend = fold.extend
         for pos, raw in enumerate(binfmt.iter_names(payload)):
             off_append(len(name))
             len_append(len(raw))
             name_extend(raw)
-            folded = fold_name(raw)
-            foff_append(len(fold))
-            flen_append(len(folded))
-            fold_extend(folded)
-            if flags[pos] & FLAG_DIR:
-                cat[pos] = CAT_FOLDER
-            else:
-                dot = raw.rfind(b".")
-                if dot > 0:
-                    cat[pos] = ext_bits.get(raw[dot:].lower(), 0)
             if progress is not None and pos and pos % step == 0:
                 progress("load", pos, total, f"加载索引 {pos:,} / {total:,} 条")
         if len(name_len) != total:
             raise ValueError(f"名字区段条目数 {len(name_len)} 与头部 {total} 不符")
+        # 名字区就位后再整块折叠（不再逐名字 lower）：60 万条 680ms → ~380ms
+        fold, fold_off, fold_len = _fold_columns(name, name_off, name_len)
         self._name = name
         self._name_off = name_off
         self._name_len = name_len
         self._fold = fold
         self._fold_off = fold_off
         self._fold_len = fold_len
-        self._cat = cat
+        self._cat = None  # 懒构建：首次分类过滤时再算
         self._dead = bytearray(total)
         self._order = array("I", range(total))
         self._dead_count = 0
         self._multi_frn = None
+
+    def _category_column(self) -> bytearray:
+        """分类位图列（懒构建：目录记 ``CAT_FOLDER``，文件查扩展名表）。
+
+        依赖折叠后的名字（已小写）：不必再为每条名字调一次 ``lower()``。
+        """
+        cat = self._cat
+        if cat is not None:
+            return cat
+        flags = self._flags
+        fold = self._fold
+        off = self._fold_off
+        length = self._fold_len
+        ext_bits = _EXT_BITS
+        cat = bytearray(len(flags))
+        for slot in range(len(flags)):
+            if flags[slot] & FLAG_DIR:
+                cat[slot] = CAT_FOLDER
+                continue
+            end = off[slot] + length[slot]
+            dot = fold.rfind(b".", off[slot], end)
+            if dot > off[slot]:
+                cat[slot] = ext_bits.get(bytes(fold[dot:end]), 0)
+        self._cat = cat
+        return cat
 
     def _install_columns(
         self,
@@ -571,7 +655,7 @@ class VolumeIndex:
         ):
             raise ValueError("索引列长度不一致")
         if folds is None:
-            folds = [fold_name(raw) for raw in names]
+            folds = list(map(fold_name, names))
         self._frn = frn
         self._parent = parent
         self._size = size
@@ -584,7 +668,7 @@ class VolumeIndex:
         self._fold = bytearray(b"".join(folds))
         self._fold_len = array("H", map(len, folds))
         self._fold_off = _starts(folds)
-        self._cat = _category_column(names, flags)
+        self._cat = None  # 懒构建：首次分类过滤时再算
         self._dead = bytearray(count)
         self._order = array("I", range(count))
         self._dead_count = 0
@@ -632,7 +716,8 @@ class VolumeIndex:
                 self._size_ext[slot] = size
         self._mtime.append(mtime_code & 0xFFFFFFFF)
         self._flags.append(flags)
-        self._cat.append(self._category_bits(name_bytes, flags))
+        if self._cat is not None:
+            self._cat.append(self._category_bits(name_bytes, flags))
         self._dead.append(0)
         self._name_off.append(len(self._name))
         self._name_len.append(len(name_bytes))
@@ -653,24 +738,18 @@ class VolumeIndex:
         return _EXT_BITS.get(name_bytes[dot:].lower(), 0)
 
     def _build_dirs(self) -> None:
-        """建立「目录 FRN → (父 FRN, 名字)」映射（路径拼接的唯一依据）。"""
-        dirs: dict[int, tuple[int, str]] = {}
+        """建立「目录 FRN → 槽位」映射（路径拼接的唯一依据）。
+
+        只记槽位号：目录的父 FRN 与名字直接从槽位列读（不再逐条解码名字）。
+        """
         flags = self._flags
         frn = self._frn
-        parent = self._parent
-        name = self._name
-        off = self._name_off
-        length = self._name_len
         dead = self._dead
-        # 先一次筛出目录槽位（列表推导比带分支的循环快），再只对目录解码名字
-        dir_slots = [
-            slot for slot in range(len(flags)) if flags[slot] & FLAG_DIR and not dead[slot]
-        ]
-        for slot in dir_slots:
-            start = off[slot]
-            label = name[start : start + length[slot]].decode("utf-8", "replace")
-            dirs[frn[slot]] = (parent[slot], label)
-        self._dirs = dirs
+        self._dirs = {
+            frn[slot]: slot
+            for slot in range(len(flags))
+            if flags[slot] & FLAG_DIR and not dead[slot]
+        }
         self._paths.clear()
         self._dirs_version += 1
 
@@ -835,12 +914,25 @@ class VolumeIndex:
         find = fold.find
         bisect_right = bisect.bisect_right
         append = hits.append
+        count = len(off)
         pos = find(needle)
+        lo = 0  # 上一处命中槽位 + 1：命中位置只增不减，下一个槽位必在它之后
         while pos >= 0:
-            slot = bisect_right(off, pos) - 1
+            # 先用一个小窗口 [lo, lo + 4) 二分（密集命中只需 2 次比较）；
+            # 落在窗口外再退回全范围二分（稀疏命中）。实测 60 万库：「windows」
+            # 17.9 万命中 129ms → 92ms，稀疏命中不受影响。
+            hi = lo + _SLOT_HINT
+            if hi < count:
+                if off[hi] <= pos:
+                    slot = bisect_right(off, pos, hi) - 1
+                else:
+                    slot = bisect_right(off, pos, lo, hi) - 1
+            else:
+                slot = bisect_right(off, pos, lo) - 1
             end = off[slot] + length[slot]
             if pos + needle_len <= end and (not has_dead or not dead[slot]):
                 append(slot)
+            lo = slot + 1
             pos = find(needle, end)
         return self._in_name_order(hits)
 
@@ -849,11 +941,17 @@ class VolumeIndex:
         view = _Names(self._fold, self._fold_off, self._fold_len, self._order)
         lo = bisect.bisect_left(view, prefix)
         hi = bisect.bisect_left(view, prefix + b"\xff", lo)
+        order = self._order
+        if self._dead_count == 0:
+            # 无残留槽位：整段命中就是名称序的一段，C 层切片直接拷出
+            return order[lo:hi]
+        dead = self._dead
         out = array("I")
+        append = out.append
         for i in range(lo, hi):
-            slot = self._order[i]
-            if not self._dead[slot]:
-                out.append(slot)
+            slot = order[i]
+            if not dead[slot]:
+                append(slot)
         return out
 
     def _hits_exact(self, name: bytes) -> array:
@@ -934,12 +1032,21 @@ class VolumeIndex:
         """把任意顺序的槽位集合整理成名称序。
 
         命中少时直接按名字排序（每次取一个名字字节串当键，几千条只花几毫秒）；
-        命中很密（超过全库约 1/5）时扫一遍名称序打表更快（C 层比较 + 整数打表）。
+        命中很密（超过全库约 1/10）时扫一遍名称序打表更快（C 层比较 + 整数打表）。
         阈值按**当前库大小**取比例而不是写死的绝对数：索引越大、掩码打表越贵，
-        分界线跟着走才能两头都不吃亏（60 万库 17.9 万命中：排序 71ms → 打表 54ms）。
+        分界线跟着走才能两头都不吃亏（60 万库 17.9 万命中：排序 ~100ms → 打表 ~38ms）。
         """
-        if len(hits) * 5 <= len(self._order):
-            return array("I", sorted(hits, key=self._name_slice))
+        if len(hits) * 8 <= len(self._order):
+            # 稀疏命中：按名字排序（直接切折叠名字区当键，排序量小）。
+            fold = self._fold
+            off = self._fold_off
+            length = self._fold_len
+            return array(
+                "I",
+                sorted(hits, key=lambda slot: fold[off[slot] : off[slot] + length[slot]]),
+            )
+        # 密集命中：扫一遍名称序按位图挑选（``mask[slot]`` 是 C 层下标，比排序的
+        # 名字切片快得多；60 万库 17.9 万命中：排序 ~100ms → 打表 ~38ms）。
         mask = bytearray(len(self._frn))
         for slot in hits:
             mask[slot] = 1
@@ -960,11 +1067,11 @@ class VolumeIndex:
         source: Iterable[int] = hits if hits is not None else self._order
         out = array("I")
         mtime = self._mtime
-        cat = self._cat
         size = self._size
         dead = self._dead
         check_dead = self._dead_count > 0
         all_cat = cat_mask == CAT_ALL
+        cat: bytearray | bytes = b"" if all_cat else self._category_column()
         if hi_size is None:
             for slot in source:
                 if check_dead and dead[slot]:
@@ -1130,7 +1237,7 @@ class VolumeIndex:
     def _expand_subtree(self, roots: set[int]) -> set[int]:
         """把排除根目录 FRN 扩成「子树里全部目录 FRN」（含根自身）。
 
-        做法：单趟把 ``_dirs``（目录 FRN → (父 FRN, 名字)）读成「父 → 子列表」，
+        做法：单趟把 ``_dirs``（目录 FRN → 槽位）读成「父 → 子列表」，
         再从根做一次 BFS。只走目录（20 万级），不碰 120 万条文件名。
 
         Args:
@@ -1140,8 +1247,9 @@ class VolumeIndex:
             根自身 + 所有后代目录的 FRN 集合。
         """
         children: dict[int, list[int]] = {}
-        for frn, (parent, _label) in self._dirs.items():
-            children.setdefault(parent, []).append(frn)
+        parent_of = self._parent
+        for frn, slot in self._dirs.items():
+            children.setdefault(parent_of[slot], []).append(frn)
         out: set[int] = set()
         stack = list(roots)
         while stack:
@@ -1211,12 +1319,12 @@ class VolumeIndex:
         paths = {frn: self._dir_path(frn).casefold() for frn in self._dirs}
         ordered = sorted(paths.items(), key=lambda kv: kv[1])
         rank_of = {frn: rank for rank, (frn, _path) in enumerate(ordered)}
-        ranks = array("I", bytes(4 * len(self._frn)))
-        parent = self._parent
-        get = rank_of.get
-        for slot in range(len(parent)):
-            ranks[slot] = get(parent[slot], 0)
+        # ``map(get, parent, repeat(0))`` 全程在 C 层跑（600k 槽位 54ms → 32ms）
+        ranks = array("I", map(rank_of.get, self._parent, repeat(0)))
         self._perm[("pathrank", False)] = ranks
+        # 排完就把路径备忘录放掉：一次快排会把全部目录路径（15 万条约 28MB）都
+        # 记进去，而排序只需要名次数组；后续显示一页（200 条）重算路径很便宜。
+        self._paths.clear()
         return ranks
 
     def page(
@@ -1367,15 +1475,21 @@ class VolumeIndex:
         current = frn
         prefix: str | None = None
         guard = 0
+        parent_of = self._parent
+        name = self._name
+        off = self._name_off
+        length = self._name_len
         while guard < 96:
             hit = self._paths.get(current)
             if hit is not None:
                 prefix = hit + "\\"
                 break
-            entry = self._dirs.get(current)
-            if entry is None:
+            slot = self._dirs.get(current)
+            if slot is None:
                 break
-            parent, label = entry
+            parent = parent_of[slot]
+            start = off[slot]
+            label = name[start : start + length[slot]].decode("utf-8", "replace")
             chain.append(current)
             labels.append(label)
             if parent == current:
@@ -1585,7 +1699,7 @@ class VolumeIndex:
                 assert self._frn_slots is not None
                 self._frn_slots.insert(at, slot)
             if is_dir:
-                self._dirs[frn] = (parent, name)
+                self._dirs[frn] = slot
                 self._paths.clear()
                 self._dirs_version += 1  # 目录树变了：排除子树缓存失效
             self._perm.clear()
@@ -1683,17 +1797,12 @@ class VolumeIndex:
         self._version += 1
         self._match_cache.clear()
         frn = self._frn[slot]
-        if self._flags[slot] & FLAG_DIR and frn in self._dirs:
+        if self._flags[slot] & FLAG_DIR and self._dirs.get(frn) == slot:
             # 同一个目录 FRN 可能刚被改名/移动（新槽位已写入 _dirs），此时再删旧槽位
             # 不能把新名字对应的目录映射一起删掉，否则它的子项路径会全部断链。
-            start = self._name_off[slot]
-            label = self._name[start : start + self._name_len[slot]].decode(
-                "utf-8", "replace"
-            )
-            if self._dirs[frn] == (self._parent[slot], label):
-                del self._dirs[frn]
-                self._paths.clear()
-                self._dirs_version += 1  # 目录树变了：排除子树缓存失效
+            del self._dirs[frn]
+            self._paths.clear()
+            self._dirs_version += 1  # 目录树变了：排除子树缓存失效
         self._perm.clear()
 
 

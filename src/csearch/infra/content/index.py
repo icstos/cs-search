@@ -9,7 +9,8 @@
   这一个用途** —— 判断「自上次索引后这篇文档变没变」。路径 / 名称 / 展示用的时间
   一律不存在这里（那是 FRN 文件名索引的职责）。
 * **文档→词条** ``_doc_terms: FRN → (term, ...)``：只为了更新 / 删除文档时能把它
-  从各倒排表里摘掉（内存结构，不落盘；加载时由倒排表反推）。
+  从各倒排表里摘掉（内存结构，不落盘；加载时**懒构建** —— 只读会话不花这份时间与
+  内存，首次增删时才由倒排表反推整表）。
 
 并发：每个索引自带 ``RLock``；后台增量线程（写）与前台搜索线程（读）都经它进出，
 临界区是纯内存操作（毫秒级）。
@@ -47,7 +48,12 @@ class ContentIndex:
         self._lock = threading.RLock()
         self._terms: dict[str, array] = {}
         self._docs: dict[int, int] = {}
+        #: 文档 → 词条：只为更新 / 删除文档时能把它从各倒排表里摘掉（不落盘，由倒排表反推）。
+        #: 加载后**懒构建**（``_doc_terms_complete = False``）：一个会话若只读不写，
+        #: 这份百万项级的内存表就永远不用建（省时间也省内存）；首次真需要时由
+        #: :meth:`_ensure_doc_terms` 一次建全。
         self._doc_terms: dict[int, tuple[str, ...]] = {}
+        self._doc_terms_complete = True
         self._posting_count = 0
 
     # ================================================================== 只读属性
@@ -118,9 +124,13 @@ class ContentIndex:
     def remove(self, frn: int) -> bool:
         """从全部倒排表里摘除该文档（含基线）；返回它是否曾经存在。"""
         with self._lock:
+            if frn not in self._docs:
+                return False
+            if frn not in self._doc_terms and not self._doc_terms_complete:
+                self._ensure_doc_terms()
             terms = self._doc_terms.pop(frn, None)
             if terms is None:
-                return False
+                terms = ()
             self._docs.pop(frn, None)
             base = frn << FRN_SHIFT
             for term in terms:
@@ -141,6 +151,7 @@ class ContentIndex:
             self._terms.clear()
             self._docs.clear()
             self._doc_terms.clear()
+            self._doc_terms_complete = True
             self._posting_count = 0
 
     # ================================================================== 查询
@@ -227,15 +238,25 @@ class ContentIndex:
 
     # ================================================================== 载入（持久化层调用）
     def _install(self, terms: dict[str, array], docs: dict[int, int]) -> None:
-        """装入持久化层解出的倒排表与文档表，并反推「文档→词条」。"""
+        """装入持久化层解出的倒排表与文档表（「文档→词条」表留待首次增删时再建）。"""
         with self._lock:
-            doc_terms: dict[int, list[str]] = {frn: [] for frn in docs}
-            for term, arr in terms.items():
-                for packed in arr:
-                    bucket = doc_terms.get(packed >> FRN_SHIFT)
-                    if bucket is not None:
-                        bucket.append(term)
             self._terms = terms
             self._docs = docs
-            self._doc_terms = {frn: tuple(bucket) for frn, bucket in doc_terms.items()}
+            self._doc_terms = {}
+            self._doc_terms_complete = False
             self._posting_count = sum(len(arr) for arr in terms.values())
+
+    def _ensure_doc_terms(self) -> None:
+        """从倒排表反推「文档 → 词条」整表（懒构建；调用方必须已持锁）。
+
+        代价与文档量×词条数成正比，所以只在首次需要摘除 / 整表已有文档时一次建全。
+        """
+        doc_terms: dict[int, list[str]] = {frn: [] for frn in self._docs}
+        get_bucket = doc_terms.get
+        for term, arr in self._terms.items():
+            for packed in arr:
+                bucket = get_bucket(packed >> FRN_SHIFT)
+                if bucket is not None:
+                    bucket.append(term)
+        self._doc_terms = {frn: tuple(bucket) for frn, bucket in doc_terms.items()}
+        self._doc_terms_complete = True

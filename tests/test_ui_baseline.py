@@ -318,6 +318,52 @@ class BuiltUiDeprecationTests(unittest.TestCase):
         )
 
 
+class RowGestureLayerTests(unittest.TestCase):
+    """行内手势分层：只有「路径」列自带 GestureDetector，其余列交行外层统一接。
+
+    每行少 5 层控件（20 → 16 个），首次出结果的冷构建 116 → ~80ms；按列双击语义不变
+    （路径列→打开所在文件夹，其余列→打开条目）。
+    """
+
+    @staticmethod
+    def _item() -> object:
+        from csearch.models.entities import ResultItem
+
+        return ResultItem(
+            name="a.txt",
+            path="C:\\x",
+            full_path="C:\\x\\a.txt",
+            size=1,
+            mtime=None,
+            is_folder=False,
+            ext=".txt",
+            size_str="1 B",
+            date_str="",
+        )
+
+    def test_only_path_cell_owns_a_gesture_detector(self) -> None:
+        import ui
+
+        from csearch.models.constants import columns_for
+        from csearch.view.results import _row_cells
+
+        ctx = mock.MagicMock()
+        ctx.state = AppState()
+        item = self._item()
+        cells = _row_cells(ctx, item, 3, False)  # type: ignore[arg-type]
+        cols = [col for col, _title, _align in columns_for(ctx.state.scope)]
+        self.assertEqual(len(cells), len(cols))
+        with_gesture = [
+            col for col, cell in zip(cols, cells) if isinstance(cell, ui.GestureDetector)
+        ]
+        self.assertEqual(with_gesture, ["path"])
+        # 路径列单击带列名（双击据此走「打开所在文件夹」）；其余列不挂内层手势
+        path_cell = cells[cols.index("path")]
+        self.assertIsNotNone(path_cell.on_tap)
+        path_cell.on_tap(None)
+        ctx.selection.on_row_click.assert_called_with(3, "path")
+
+
 class UiClipboardAdapterTests(unittest.TestCase):
     """把 cs-ui ``Clipboard`` 服务适配成 Clipboard 端口。"""
 
