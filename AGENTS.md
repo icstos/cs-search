@@ -7,7 +7,7 @@
 
 CSearch —— Windows 10/11 本地 NTFS 文件名/内容搜索桌面应用。
 
-- **技术栈**：Python 3.12+、cs-ui 1.2.1（`import ui`，唯一 UI 依赖，自带同系列 flet 1.2.x）、
+- **技术栈**：Python 3.12+、cs-ui 1.2.2（`import ui`，唯一 UI 依赖，自带同系列 flet 1.2.x）、
   自研 MFT + FRN 树索引（仅解析 MFT 用 `dissect.ntfs`，其余标准库）。
 - **架构**：MVVM + 五层单向依赖 `models → infra → service → viewmodel → view`，
   组装根 `src/csearch/bootstrap.py`，入口 `main.py` / `csearch`。
@@ -26,7 +26,7 @@ CSearch —— Windows 10/11 本地 NTFS 文件名/内容搜索桌面应用。
 
 ## 硬约束（测试会守）
 
-1. **依赖/UI 基线**：`pyproject.toml` 只声明 `cs-ui>=1.2.1,<1.3`；不要直接声明或 import flet。
+1. **依赖/UI 基线**：`pyproject.toml` 只声明 `cs-ui>=1.2.2,<1.3`；不要直接声明或 import flet。
    视图层只 `import ui`；同名但语义不同的控件走 `ui.ft.X`（当前仅 `dialogs.py` 的
    `Switch`，白名单在 `tests/test_ui_baseline.py`）。flet 1.2 输入框边框只用 `border=`
    （`TextField` / `Dropdown` 不得用已弃用的 `border_radius` / `border_color` /

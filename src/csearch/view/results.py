@@ -606,7 +606,7 @@ def _indexing_card(ctx: AppContext) -> ui.Control:
             ui.Container(
                 width=280,
                 content=ui.ProgressBar(
-                    value=progress, height=4, bar_height=4, color=ACCENT
+                    progress=progress, height=4, bar_height=4, color=ACCENT
                 ),
             )
         )
@@ -682,7 +682,7 @@ def _content_card(
             ui.Container(
                 width=280,
                 content=ui.ProgressBar(
-                    value=progress, height=4, bar_height=4, color=ACCENT
+                    progress=progress, height=4, bar_height=4, color=ACCENT
                 ),
             )
         )
@@ -747,6 +747,23 @@ def _content_building_card(ctx: AppContext) -> ui.Control:
 
 
 # --------------------------------------------------------------------- 列表
+def _search_progress_bar() -> ui.Control:
+    """搜索进行时叠在列表顶部的 2px 进度条。
+
+    cs-ui 1.2.2 起 ``ui.ProgressBar`` 是随主题重绘的函数构建器，只接受
+    progress / role / color / 尺寸参数，不再继承 ``ft.ProgressBar`` 的
+    ``left/top/right`` 定位字段；Stack 的贴边定位交给外层 Container。
+    """
+    return ui.Container(
+        left=0,
+        top=0,
+        right=0,
+        height=2,
+        ignore_interactions=True,  # 不拦截结果行点击
+        content=ui.ProgressBar(height=2, color=ACCENT, bar_height=2),
+    )
+
+
 @ui.component
 def Results(ctx: AppContext) -> ui.Control:
     state = ctx.state
@@ -845,11 +862,7 @@ def Results(ctx: AppContext) -> ui.Control:
         overlay: list[ui.Control] = []
         if state.searching:
             # 2px 顶部进度条：不遮内容、不改变布局高度（比转圈更贴合列表语义）
-            overlay.append(
-                ui.ProgressBar(
-                    left=0, top=0, right=0, height=2, color=ACCENT, bar_height=2
-                )
-            )
+            overlay.append(_search_progress_bar())
         if not state.searching and not rows:
             overlay.append(_empty_hint(state.scope, state.path_filter))
 

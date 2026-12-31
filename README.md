@@ -5,7 +5,7 @@
 **索引内核是从零自研的「FRN 树 + 纯二进制索引」**：直接读 NTFS 的 ``$MFT``、以 FRN（文件引用号）
 建目录树、USN Change Journal 做增量 —— 不依赖 Everything、py-ntfs-quick-index 或任何第三方
 搜索 SDK；唯一的第三方库是 ``dissect.ntfs``（解析 ``$BOOT`` / ``$MFT`` 的物理分布）。
-UI 栈：Python 3.12 + **cs-ui 1.2.1**（自有组件库，底层 Flet 1.2.1；`pyproject.toml` 只声明 `cs-ui>=1.2.1,<1.3`，flet 由 cs-ui 自带同系列约束）。
+UI 栈：Python 3.12 + **cs-ui 1.2.2**（自有组件库，底层 Flet 1.2.2；`pyproject.toml` 只声明 `cs-ui>=1.2.2,<1.3`，flet 由 cs-ui 自带同系列约束）。
 
 ## 快速开始
 
@@ -88,17 +88,22 @@ FRN 树：每个条目只存「FRN + 父 FRN + 名字 + 属性 + 体积 + 修改
 强调色为蓝（`ui.PRIMARY_SEEDS["blue"]`）；对话框/菜单用 `ui.AlertDialog` 与
 M3 浮层阴影，通知用 cs-ui 的 `ui.Message`（顶部居中浮动，不遮挡状态栏；系统级通报才用 `ui.Notification`）。
 
-**UI 依赖基线（cs-ui 1.2.1 / flet 1.2.1）**：`pyproject.toml` 只声明
-`cs-ui>=1.2.1,<1.3`（cs-ui 自带同系列 flet 1.2.x，不直接声明或 import flet）。
+**UI 依赖基线（cs-ui 1.2.2 / flet 1.2.2）**：`pyproject.toml` 只声明
+`cs-ui>=1.2.2,<1.3`（cs-ui 自带同系列 flet 1.2.x，不直接声明或 import flet）。
 令牌与 `current_mode()` 从 `ui` 顶层公共面导入；`ui` 同名但语义不同的控件走
-`ui.ft.X` 兼容门面（当前仅设置行的原生开关 `ui.ft.Switch`）。flet 1.2 适配口径：
+`ui.ft.X` 兼容门面（当前仅设置行的原生开关 `ui.ft.Switch`）。flet 1.2 / cs-ui 1.2.2 适配口径：
 键盘事件 `KeyboardEvent.key` 是 `KeyboardKey` 枚举（str 子类、与字符串值相等，
 `infra/ui_events.py::normalize_key` 两种都收）；`SegmentedButton.selected` 是
 `set[str]`；输入框边框只走 `border=`（`TextField` / `Dropdown` 不得再用已弃用的
 `border_radius` / `border_color` / `border_width` / `focused_border_*`）；
-`Text(spans=...)` 的省略号在 1.2 正常生效。`tests/test_ui_baseline.py` 把依赖下限
-与 cs-ui 的 `FLET_MIN` / `FLET_SERIES` 对账，并用 flet 自己的 `validate` 扫描
-搜索栏/设置四页/对话框/结果行控件树，弃用字段直接红灯。
+`Text(spans=...)` 的省略号在 1.2 正常生效。cs-ui 1.2.2 起 `ui.ProgressBar` 是随主题
+重绘的函数构建器，只接受 `progress / role / color / bgcolor / bar_height /
+border_radius / width / height / semantics_*`，不再继承 `ft.ProgressBar` 的
+`left / top / right / bottom` 定位字段——需要贴边叠放时由外层 `ui.Container` 定位。
+`tests/test_ui_baseline.py` 把依赖下限与 cs-ui 的 `FLET_MIN` / `FLET_SERIES` 对账，
+用 flet 自己的 `validate` 扫描搜索栏/设置四页/对话框/结果行/进度卡片控件树，
+再用 `inspect.signature` 逐调用点对账 `ui.*` 关键字参数，弃用字段与 cs-ui 契约
+不匹配都直接红灯。
 
 ## 功能
 

@@ -1,8 +1,8 @@
-"""UI 基线回归：cs-ui 1.2.1 / flet 1.2.1 的依赖下限与渲染期无弃用字段。
+"""UI 基线回归：cs-ui 1.2.2 / flet 1.2.2 的依赖下限与渲染期无弃用字段。
 
-对应 cs-ui 今日更新到 V1.2.1（flet 1.2.1 正式版基线、清理旧版本兼容）：
+对应 cs-ui 近期更新（当前基线 V1.2.2）：
 
-1. **依赖基线**：``pyproject.toml`` 只声明 ``cs-ui>=1.2.1,<1.3``（cs-ui 自带同系列
+1. **依赖基线**：``pyproject.toml`` 只声明 ``cs-ui>=1.2.2,<1.3``（cs-ui 自带同系列
    flet 1.2.x），门槛与 cs-ui 自己的 ``ui.version.FLET_MIN`` / ``FLET_SERIES``
    咬合，不抄死版本号；``src/csearch/__init__.py`` 与 ``pyproject.toml`` 的版本号
    同值。
@@ -14,6 +14,9 @@
 4. **不碰弃用字段 / 不直接依赖 flet**：把搜索栏、设置四页、对话框、结果行、菜单的
    控件树建出来，用 flet 自己的 ``validate`` 逐个跑，``DeprecationWarning`` 即红灯；
    源码级 AST 再拦住已弃用输入边框字段、旧 ``InputBorder`` 成员与直接 ``import flet``。
+5. **组件参数面契约**：cs-ui 把部分组件从 flet 子类改成函数构建器后（如
+   ``ProgressBar`` 只接受 progress / role / 配色 / 尺寸），旧定位或旧字段名会直接抛
+   ``TypeError``；AST 逐调用点对账当前签名，避免只在渲染到对应分支时才炸。
 """
 
 from __future__ import annotations
@@ -45,9 +48,12 @@ from csearch.view.dialogs import (
 )
 from csearch.view.menu import _hint, _separator
 from csearch.view.results import (
+    _content_card,
     _empty_hint,
+    _indexing_card,
     _match_card,
     _match_toggle,
+    _search_progress_bar,
     _table_header,
 )
 from csearch.view.searchbar import _dropdown, _search_field
@@ -100,7 +106,7 @@ def _cs_ui_requirement() -> tuple[str, dict[str, str], list[str]]:
 
 
 class DependencyBaselineTests(unittest.TestCase):
-    """cs-ui 1.2.1 / flet 1.2.x 的声明与安装事实一致。"""
+    """cs-ui 1.2.2 / flet 1.2.x 的声明与安装事实一致。"""
 
     def test_cs_ui_floor_and_ceiling_match_cs_ui_supported_flet_series(self) -> None:
         from ui import __version__ as ui_version
@@ -259,6 +265,7 @@ class BuiltUiDeprecationTests(unittest.TestCase):
 
         ctx = mock.MagicMock()
         ctx.state = AppState()
+        ctx.state.engine_progress = 0.5
         ctx.services.select_on_focus = False
 
         surfaces: list[object] = [
@@ -272,6 +279,15 @@ class BuiltUiDeprecationTests(unittest.TestCase):
             _separator(),
             _hint("Ctrl+E"),
             _hint("双击路径"),
+            _search_progress_bar(),
+            _indexing_card(ctx),
+            _content_card(
+                "正在建立内容索引",
+                "正在为文本文档建立内容索引，稍等即可搜索",
+                ui.Icons.HOURGLASS_TOP,
+                ui.Colors.PRIMARY,
+                progress=0.5,
+            ),
             _dialog_shell(
                 "标题", ui.Column(controls=[ui.Text("正文")]), [ui.TextButton("取消")]
             ),
@@ -315,6 +331,75 @@ class BuiltUiDeprecationTests(unittest.TestCase):
             offenders,
             [],
             "用了 flet 已弃用的字段（1.3.0 会移除）：\n" + "\n".join(offenders),
+        )
+
+
+class SearchProgressBarTests(unittest.TestCase):
+    """搜索结果顶部的 2px 进度条：定位在容器上，进度条本身只收 cs-ui 新参数。"""
+
+    def test_overlay_positions_through_container(self) -> None:
+        import ui
+
+        bar = _search_progress_bar()
+        self.assertIsInstance(bar, ui.Container)
+        self.assertEqual((bar.left, bar.top, bar.right), (0, 0, 0))
+        self.assertEqual(bar.height, 2)
+        self.assertTrue(bar.ignore_interactions)
+        self.assertIsNotNone(bar.content)
+
+
+class CsUiCallContractTests(unittest.TestCase):
+    """源码里所有 ``ui.Component(...)`` 调用都与当前 cs-ui 签名兼容。
+
+    cs-ui 近期把部分组件从 ``ft.control`` 子类改成函数构建器（例如 ProgressBar），
+    参数面由「继承 flet 全部字段」收窄为显式白名单；再传 ``left=`` / ``value=`` 之类
+    的旧字段会在渲染时抛 ``TypeError``。这里用 ``inspect.signature`` 逐调用点对账，
+    避免同类回归只靠运行到对应分支才暴露。
+    """
+
+    def test_ui_component_calls_accept_keywords(self) -> None:
+        import inspect
+
+        import ui
+
+        offenders: list[str] = []
+        paths = [*sorted(SOURCE_ROOT.rglob("*.py")), ROOT / "app.py"]
+        for path in paths:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                if not (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "ui"
+                ):
+                    continue
+                obj = getattr(ui, fn.attr, None)
+                if obj is None:
+                    continue
+                module = getattr(obj, "__module__", "") or ""
+                if not module.startswith("ui."):
+                    continue  # flet 原生控件交给上面的 validate 兜底
+                try:
+                    sig = inspect.signature(obj)
+                except (TypeError, ValueError):
+                    continue
+                if any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values()):
+                    continue
+                accepted = {
+                    p.name
+                    for p in sig.parameters.values()
+                    if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+                }
+                for kw in node.keywords:
+                    if kw.arg is not None and kw.arg not in accepted:
+                        offenders.append(
+                            f"{path.name}:{node.lineno}: ui.{fn.attr}({kw.arg}=…)"
+                        )
+        self.assertEqual(
+            offenders, [], "cs-ui 组件不接受的参数：\n" + "\n".join(offenders)
         )
 
 
