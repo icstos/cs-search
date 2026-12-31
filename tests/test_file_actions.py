@@ -438,6 +438,9 @@ class _Recorder:
     async def scroll_results(self, *args, **kwargs) -> None:
         self.calls.append(("scroll",))
 
+    def set_query(self, text: str, run: bool = True) -> None:
+        self.calls.append(("set_query", text))
+
     def close(self) -> None:
         self.calls.append(("menu.close",))
 
@@ -478,6 +481,49 @@ class ShortcutTests(unittest.TestCase):
         asyncio.run(kb.handle(KeyStroke("c", True)))
         asyncio.run(kb.handle(KeyStroke("x", True)))
         self.assertEqual(rec.calls, [])
+
+    def test_ctrl_a_does_not_select_results_in_search_focus(self) -> None:
+        # 回归：搜索框聚焦时 Ctrl+A 必须留给输入框「全选文字」，页面不得全选结果
+        kb, rec, state = self._keyboard(Focus.SEARCH)
+        state.selected = set()
+        asyncio.run(kb.handle(KeyStroke("a", True)))
+        self.assertEqual(state.selected, set())
+        self.assertEqual(state.focus, Focus.SEARCH)
+        self.assertEqual(rec.calls, [])
+        # 已有选中也不得被扩大成全选
+        state.selected, state.anchor = {1}, 1
+        asyncio.run(kb.handle(KeyStroke("a", True)))
+        self.assertEqual(state.selected, {1})
+
+    def test_ctrl_a_selects_all_results_in_list_focus(self) -> None:
+        kb, rec, state = self._keyboard(Focus.LIST)
+        state.selected = set()
+        asyncio.run(kb.handle(KeyStroke("a", True)))
+        self.assertEqual(state.selected, {0, 1})
+        self.assertEqual(state.anchor, 0)
+        self.assertEqual(rec.calls, [])
+
+    def test_page_shortcuts_blocked_in_search_focus_except_allowlist(self) -> None:
+        # Ctrl+D / Ctrl+E / F2 / Delete 都不得在搜索框焦点下误触
+        kb, rec, state = self._keyboard(Focus.SEARCH)
+        for stroke in (
+            KeyStroke("d", True),
+            KeyStroke("e", True),
+            KeyStroke("f2"),
+            KeyStroke("delete"),
+            KeyStroke("enter"),
+        ):
+            asyncio.run(kb.handle(stroke))
+        self.assertEqual(rec.calls, [])
+        self.assertEqual(state.selected, {1})
+        # 白名单：F5 刷新搜索、Esc 清空查询、↓ 进列表选中首行
+        asyncio.run(kb.handle(KeyStroke("f5")))
+        self.assertEqual(rec.calls[-1], ("search",))
+        asyncio.run(kb.handle(KeyStroke("escape")))
+        self.assertEqual(rec.calls[-1], ("set_query", ""))
+        asyncio.run(kb.handle(KeyStroke("arrowdown")))
+        self.assertEqual(state.selected, {0})
+        self.assertEqual(state.focus, Focus.LIST)
 
     def test_copy_shortcuts_blocked_when_dialog_open(self) -> None:
         kb, rec, _ = self._keyboard(Focus.LIST, dialog=DialogKind.RENAME)
