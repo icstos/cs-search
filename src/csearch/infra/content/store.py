@@ -19,13 +19,16 @@
 
 头部（128 字节）::
 
-    0  8s magic  8 H version  10 H flags  12 I header_size
+    0  8s magic  8 H version  10 H max_file_mb  12 I header_size
     16 I doc_count  20 I term_count  24 I posting_count  28 I block_count
     32 Q serial
     40 11 × (I offset, I size)   → 结束于 128（只用前 4 组，其余保留为 0）
 
-损坏 / 版本不符 / 卷序列号不匹配 → :func:`load` 返回 ``None``，由引擎走对该卷的
-全量对齐（绝不半读半信）。
+``max_file_mb`` 是构建该索引时的单文件上限（索引配置指纹）：重启加载后与新配置
+比对，变了只重算受影响文档（不再整卷重读），并把新上限随下一次落盘写回头部。
+
+损坏 / 版本不符 / 配置缺失 / 卷序列号不匹配 → :func:`load` 返回 ``None``，由引擎走
+对该卷的对齐（绝不半读半信）。
 """
 
 from __future__ import annotations
@@ -39,8 +42,8 @@ from csearch.infra.content.index import FRN_SHIFT, ContentIndex
 from csearch.infra.mftidx.codec import common_prefix, write_varint
 
 MAGIC = b"CSCTX001"
-#: 文件格式版本：与内存结构 / 编码语义绑定，改了编码就 +1（旧文件自动作废重建）
-VERSION = 1
+#: 文件格式版本：与内存结构 / 配置指纹（max_file_mb）绑定，改了编码就 +1
+VERSION = 2
 HEADER_SIZE = 128
 #: 词表每块的词条数：块首独立存储，块内只存「共享前缀长 + 后缀」。越小越好随机访问，
 #: 越大越省空间 —— 与文件名索引取同一个值（32），实测够用。
@@ -142,7 +145,9 @@ def save(path: str, index: ContentIndex) -> int:
         pos += len(sec)
 
     header = bytearray(HEADER_SIZE)
-    struct.pack_into("<8sHHI", header, 0, MAGIC, VERSION, 0, HEADER_SIZE)
+    struct.pack_into(
+        "<8sHHI", header, 0, MAGIC, VERSION, index.max_file_mb & 0xFFFF, HEADER_SIZE
+    )
     struct.pack_into(
         "<IIII",
         header,
@@ -180,8 +185,13 @@ def load(path: str, root: str) -> ContentIndex | None:
         return None
     if len(blob) < HEADER_SIZE:
         return None
-    magic, version, _flags, header_size = struct.unpack_from("<8sHHI", blob, 0)
-    if magic != MAGIC or version != VERSION or header_size != HEADER_SIZE:
+    magic, version, max_file_mb, header_size = struct.unpack_from("<8sHHI", blob, 0)
+    if (
+        magic != MAGIC
+        or version != VERSION
+        or header_size != HEADER_SIZE
+        or max_file_mb == 0
+    ):
         return None
     doc_count, term_count, posting_count, block_count = struct.unpack_from(
         "<IIII", blob, 16
@@ -215,7 +225,7 @@ def load(path: str, root: str) -> ContentIndex | None:
             return None
     except (IndexError, ValueError, UnicodeDecodeError, struct.error):
         return None
-    index = ContentIndex(root, serial)
+    index = ContentIndex(root, serial, max_file_mb=max_file_mb)
     index._install(term_postings, docs)  # noqa: SLF001
     return index
 

@@ -281,6 +281,7 @@ class IndexStoreTests(unittest.TestCase):
         self.assertEqual(loaded.posting_count, index.posting_count)
         self.assertEqual(loaded.match([["alpha", "内容"]]), expected_and)
         self.assertEqual(loaded.stamp_of(200), make_stamp(2000, 22))
+        self.assertEqual(loaded.max_file_mb, index.max_file_mb)  # 配置指纹随文件持久化
         loaded.remove(200)  # 文档→词条 由倒排表反推（懒构建），加载后仍可删
         self.assertIsNone(loaded.stamp_of(200))
 
@@ -356,6 +357,17 @@ class VolumeContentHelpersTests(unittest.TestCase):
         files = index.list_text_files(("D:\\work",), exts)
         self.assertEqual({f.frn for f in files}, {60, 61, 62})  # 卷根的 outside.txt 不在范围内
 
+    def test_text_file_meta_matches_list_text_files(self) -> None:
+        """轻量候选元数据与完整列表同源：FRN / 体积 / 日期码一致（对齐结果可复算）。"""
+        index = _build_volume()
+        exts = frozenset(e.encode() for e in (".txt", ".md", ".py"))
+        files = index.list_text_files(("D:\\work",), exts)
+        meta = index.text_file_meta(("D:\\work",), exts)
+        self.assertEqual(
+            [(frn, size, mtime_code) for frn, _slot, size, mtime_code in meta],
+            [(f.frn, f.size, f.mtime_code) for f in files],
+        )
+
     def test_incremental_add_updates_frn_lookup(self) -> None:
         index = _build_volume()
         index.lookup_slot(60)  # 触发懒构建 FRN 查找索引
@@ -386,15 +398,22 @@ class FakeCatalog:
 
     ``generation`` 是文件名索引的内容版本号（真实引擎每应用一批 USN 变更 +1）：
     内容搜索缓存把它算进键，用来捕获「只改名 / 改路径、内容未变」的失效。
+
+    ``handle=None`` 可模拟真实启动时序：FRN 索引在后台加载，内容引擎线程先起步，
+    卷稍后才通过 :meth:`attach` 到达并推送整卷对齐。
     """
 
-    def __init__(self, handle: VolumeHandle) -> None:
+    def __init__(self, handle: VolumeHandle | None = None) -> None:
         self._handle = handle
         self.listeners: list = []
         self.generation = 0
 
     def content_volumes(self) -> list[VolumeHandle]:
-        return [self._handle]
+        return [] if self._handle is None else [self._handle]
+
+    def attach(self, handle: VolumeHandle) -> None:
+        """模拟 FRN 索引卷加载完成（之后由调用方推 rescan）。"""
+        self._handle = handle
 
     def subscribe_changes(self, listener) -> None:
         self.listeners.append(listener)
@@ -456,7 +475,8 @@ class ContentEngineTests(unittest.TestCase):
         for frn, parent, name, path in layout:
             add(frn, parent, name, False, os.path.getsize(path), 2000 + frn)
         self.volume = VolumeIndex.from_scan(self.root, scan, serial=42, journal_id=7, next_usn=0)
-        self.catalog = FakeCatalog(VolumeHandle(self.root, self.volume))
+        self.handle = VolumeHandle(self.root, self.volume)
+        self.catalog = FakeCatalog(self.handle)
         self.engine = ContentIndexEngine(
             self.catalog,
             index_dir=self.idx_dir,
@@ -552,6 +572,101 @@ class ContentEngineTests(unittest.TestCase):
         self.assertEqual(status.docs, 5)
         result = again.search(QuerySpec(keyword="python", scope="content"), "rel", True, 0, 50)
         self.assertEqual(result.total, 3)
+
+    def _late_engine(
+        self, *, max_file_mb: int = 10
+    ) -> tuple[FakeCatalog, ContentIndexEngine]:
+        """全新引擎 + 卷尚未就绪（真实启动时序：MFT 后台加载，内容线程先起步）。"""
+        catalog = FakeCatalog(None)
+        engine = ContentIndexEngine(
+            catalog,
+            index_dir=self.idx_dir,
+            folders=(self.docs,),
+            max_file_mb=max_file_mb,
+            flush_seconds=60,
+        )
+        self.addCleanup(engine.stop)
+        time.sleep(0.1)  # 让内容线程先跑完「无卷可对齐」的启动轮
+        return catalog, engine
+
+    def test_restart_with_late_volume_reuses_persisted_index(self) -> None:
+        """重启后卷晚到：直接恢复 .csctx 做增量对齐，不重读 / 重分词任何未变文档。"""
+        self.engine.stop()
+        catalog, again = self._late_engine()
+        with mock.patch.object(textio, "load_text", wraps=textio.load_text) as spy:
+            catalog.attach(self.handle)
+            catalog.push(self.root, rescan=True)
+            status = self._wait_ready(again)
+        self.assertTrue(status.ready, status)
+        self.assertEqual(status.docs, 5)
+        self.assertEqual(spy.call_count, 0)  # 持久化索引被复用，文档零重读
+        result = again.search(QuerySpec(keyword="python", scope="content"), "rel", True, 0, 50)
+        self.assertEqual(result.total, 3)
+
+    def test_restart_with_late_volume_indexes_only_changed_document(self) -> None:
+        """重启后只有改动的那篇文档被重读，其余文档沿用持久化倒排。"""
+        self.engine.stop()
+        b_md = os.path.join(self.docs, "b.md")
+        self._write(b_md, "# 标题\nRust and typescript interop\n".encode("utf-8"))
+        self.volume.touch(100, "b.md", size=os.path.getsize(b_md), mtime_code=9999)
+        catalog, again = self._late_engine()
+        with mock.patch.object(textio, "load_text", wraps=textio.load_text) as spy:
+            catalog.attach(self.handle)
+            catalog.push(self.root, rescan=True)
+            status = self._wait_ready(again)
+        self.assertTrue(status.ready, status)
+        self.assertEqual(status.docs, 5)
+        self.assertEqual(spy.call_count, 1)  # 仅 b.md 被重新读取
+        self.assertEqual(again.search(QuerySpec(keyword="typescript", scope="content"), "rel", True, 0, 50).total, 1)
+        self.assertEqual(again.search(QuerySpec(keyword="python", scope="content"), "rel", True, 0, 50).total, 2)
+
+    def test_limit_change_reindexes_only_oversized_documents(self) -> None:
+        """单文件上限随 .csctx 持久化：调小剔除大文件词条、调大重新索引，小文档零重读。"""
+        self.engine.stop()
+        big = os.path.join(self.docs, "big.txt")
+        payload = ("megaword " * 120_000).encode("utf-8")  # ~1.05MB，超过 1MB 上限
+        self._write(big, payload)
+        self.volume.add(200, 100, "big.txt", is_dir=False, size=len(payload), mtime_code=5000)
+
+        def start(max_file_mb: int) -> tuple[ContentIndexEngine, int]:
+            catalog, engine = self._late_engine(max_file_mb=max_file_mb)
+            with mock.patch.object(textio, "load_text", wraps=textio.load_text) as spy:
+                catalog.attach(self.handle)
+                catalog.push(self.root, rescan=True)
+                status = self._wait_ready(engine)
+            self.assertTrue(status.ready, status)
+            return engine, spy.call_count
+
+        # 上限 10MB：首次索引只读新加的大文件（5 篇旧文档由 .csctx 复用）
+        engine1, reads1 = start(10)
+        self.assertEqual(reads1, 1)
+        self.assertEqual(engine1.check_status().docs, 6)
+        self.assertEqual(engine1.search(QuerySpec(keyword="megaword", scope="content"), "rel", True, 0, 50).total, 1)
+        engine1.stop()
+
+        # 上限调到 1MB：只摘除大文件基线，不读任何文档；再调回 10MB：只重读受影响文档
+        engine2, reads2 = start(1)
+        self.assertEqual(reads2, 0)  # 超上限文档无需读盘
+        self.assertEqual(engine2.check_status().docs, 6)
+        self.assertEqual(engine2.search(QuerySpec(keyword="megaword", scope="content"), "rel", True, 0, 50).total, 0)
+        engine2.stop()
+
+        engine3, reads3 = start(10)
+        self.assertEqual(reads3, 1)
+        self.assertEqual(engine3.check_status().docs, 6)
+        self.assertEqual(engine3.search(QuerySpec(keyword="megaword", scope="content"), "rel", True, 0, 50).total, 1)
+
+        # 运行期改上限同样走增量：只重算受影响文档（配置变更 → 整卷对齐，不重读小文档）
+        spec = QuerySpec(keyword="megaword", scope="content")
+        engine3.configure((self.docs,), max_file_mb=1, flush_seconds=60)
+        self._eventually(
+            lambda: engine3.check_status().ready and engine3.search(spec, "rel", True, 0, 50).total == 0
+        )
+        engine3.configure((self.docs,), max_file_mb=10, flush_seconds=60)
+        self._eventually(
+            lambda: engine3.check_status().ready and engine3.search(spec, "rel", True, 0, 50).total == 1
+        )
+        engine3.stop()
 
     # ------------------------------------------------------------------ 增量
     def test_modify_delete_and_directory_rescan(self) -> None:

@@ -738,7 +738,7 @@ def _content_building_card(ctx: AppContext) -> ui.Control:
             ],
         )
     return _content_card(
-        "正在建立内容索引",
+        "正在增量更新内容索引" if content.incremental else "正在建立内容索引",
         content.message or "正在为文本文档建立内容索引，稍等即可搜索",
         ui.Icons.HOURGLASS_TOP,
         ACCENT,
@@ -788,6 +788,7 @@ def Results(ctx: AppContext) -> ui.Control:
     content_card = (
         state.content.ready,
         state.content.building,
+        state.content.incremental,
         state.content.progress,
         state.content.message,
         state.content.error,

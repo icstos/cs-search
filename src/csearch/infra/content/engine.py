@@ -20,6 +20,12 @@
 
 **增量优先**：启动只读磁盘上的 ``.csctx``，再拿 FRN 索引的候选集与文档基线（日期码 +
 体积）比对 —— 只对「新增 / 改动 / 已删除」的文档动手，不重建全量。
+
+**按需恢复（改前先读）**：内容线程与 FRN 索引线程同时起步，内容线程第一次扫卷时
+``.csidx`` 往往还在后台加载（``volumes()`` 为空）。持久化索引的恢复收敛到
+:meth:`ContentIndexEngine._index_for`：无论卷何时就绪，第一次需要某卷的索引时先尝试
+从 ``.csctx`` 读盘（每卷每序列号只读一次），磁盘上没有有效索引才从空索引开始。这样
+重启后只要文档基线没变就不读盘、不分词；单文件上限变化也只重算受影响文档。
 """
 
 from __future__ import annotations
@@ -34,8 +40,8 @@ from collections.abc import Iterable
 from dataclasses import replace
 
 from csearch.infra.content import store, textio, tokenizer
-from csearch.infra.content.index import ContentIndex
-from csearch.infra.content.selector import DocumentSelector, TextDoc
+from csearch.infra.content.index import STAMP_MASK, ContentIndex
+from csearch.infra.content.selector import Candidate, DocumentSelector, TextDoc
 from csearch.infra.content.snippets import find_matches
 from csearch.infra.content.watcher import ChangeWatcher, Work
 from csearch.infra.mftidx.engine import MftIndexEngine, VolumeHandle, to_result_item
@@ -149,6 +155,7 @@ class ContentIndexEngine:
         self._last_progress_at = 0.0
         # 状态（对外只读快照；任何字段变化整体替换，便于界面值比较）
         self._building = False
+        self._incremental = False
         self._progress = -1.0
         self._progress_text = ""
         self._status = ContentStatus(available=True, message="正在准备内容索引…")
@@ -184,14 +191,21 @@ class ContentIndexEngine:
                 and seconds == self._flush_seconds
             ):
                 return
+            scope_changed = (
+                clean != self._folders or mb != self._max_file_mb
+            )
             self._folders = clean
             self._max_file_mb = mb
             self._max_bytes = mb << 20
             self._flush_seconds = seconds
-            self._scope_epoch += 1
-            self._reconciled.clear()
-        self._sync_status()
-        self._watcher.request("scope")
+            if scope_changed:
+                self._scope_epoch += 1
+                self._reconciled.clear()
+        if scope_changed:
+            self._sync_status()
+            self._watcher.request("scope")
+        else:
+            self._watcher.request("flush")  # 只改落盘间隔：唤醒定时器，不触发对齐
 
     def rebuild(self) -> None:
         """丢弃现有内容索引并在后台重建（设置里的「重建内容索引」）。"""
@@ -235,6 +249,7 @@ class ContentIndexEngine:
                 self._status,
                 ready=ready,
                 building=self._building,
+                incremental=self._incremental and self._building,
                 progress=self._progress if self._building else -1.0,
                 docs=docs,
                 terms=terms,
@@ -263,6 +278,7 @@ class ContentIndexEngine:
     def _end_building(self) -> None:
         with self._lock:
             self._building = False
+            self._incremental = False
             self._progress = -1.0
             self._progress_text = ""
             self._last_progress_at = 0.0
@@ -329,30 +345,91 @@ class ContentIndexEngine:
 
     # ================================================================== 启动加载
     def _load_existing(self) -> None:
-        """加载磁盘上已有的内容索引（只读文件，不读文档内容），并对齐已就绪的卷。"""
+        """启动预热：对此刻已就绪的卷恢复持久化索引并对齐。
+
+        晚到的卷（FRN 索引还在后台加载）由卷就绪后的整卷对齐调用 :meth:`_index_for`
+        按需恢复；磁盘上没有有效索引时才从空索引开始建。
+        """
         handles = self._selector.volumes()
         for handle in handles:
-            serial = handle.index.serial
-            path = self._index_path(handle.root, serial)
-            index = store.load(path, handle.root)
-            if index is not None and index.serial not in (0, serial):
-                index = None  # 卷序列号变了（换盘 / 重格式化）：旧内容索引作废
-            with self._lock:
-                if index is not None:
-                    self._indexes[handle.root] = index
-                    try:
-                        self._sizes[handle.root] = os.path.getsize(path)
-                    except OSError:
-                        self._sizes[handle.root] = 0
-                else:
-                    self._indexes.setdefault(
-                        handle.root, ContentIndex(handle.root, serial)
-                    )
+            self._index_for(handle)
         self._sync_status()
         if handles:
-            self._reconcile_roots([h.root for h in handles])
+            self._reconcile_roots([handle.root for handle in handles])
             # 启动对齐（新增 / 改动 / 删除）后的结果立即落盘：下次启动不再重做
             self._flush(force=True)
+
+    def _index_for(self, handle: VolumeHandle) -> ContentIndex:
+        """取某卷的内容索引（仅在内容线程调用）：内存没有就尝试恢复 ``.csctx``。
+
+        为什么按需恢复（改前先读）：内容线程第一次跑 :meth:`_load_existing` 时
+        ``.csidx`` 往往还没加载完（``volumes()`` 为空）。旧实现在卷就绪后的整卷
+        对齐里直接 new 一个空索引，于是每次启动都全量重读所有文档。这里把持久化
+        恢复收敛成唯一入口：每卷每序列号只读一次盘；缺失 / 版本不符 / 损坏 / 卷序列号
+        变了才从空索引开始（首次建库）。单文件上限变化只重算受影响的文档。
+
+        Args:
+            handle: 已就绪的文件名索引卷句柄。
+
+        Returns:
+            该卷的内容索引（已挂进内存表；调用方可直接读写）。
+        """
+        root = handle.root
+        serial = handle.index.serial
+        with self._lock:
+            existing = self._indexes.get(root)
+        if existing is not None and existing.serial == serial:
+            if self._adopt_limit(existing):  # 运行期改了单文件上限：只让对齐重算受影响文档
+                self._mark_dirty(root)
+            return existing
+        path = self._index_path(root, serial)
+        restored = store.load(path, root)
+        if restored is not None and restored.serial not in (0, serial):
+            restored = None  # 卷序列号变了（换盘 / 重格式化）：旧内容索引作废
+        if restored is None:
+            index = ContentIndex(root, serial, max_file_mb=self._max_file_mb)
+            size = 0
+        else:
+            index = restored
+            index.serial = serial
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+        limit_changed = self._adopt_limit(index)
+        with self._lock:
+            existing = self._indexes.get(root)
+            if existing is not None and existing.serial == serial:
+                return existing
+            self._indexes[root] = index
+            self._sizes[root] = size
+        if limit_changed:
+            self._mark_dirty(root)
+        return index
+
+    def _adopt_limit(self, index: ContentIndex) -> bool:
+        """单文件上限与索引记录不一致 → 只摘除受影响文档的基线，交给对齐重算。
+
+        超过上限的文档要么曾按旧上限读过（调小后应剔除词条），要么曾记过空基线
+        （调大后应重新读取）；它们的共同特征是体积大于 ``min(旧上限, 新上限)``，
+        上限以内的文档基线 / 词条原样复用。
+
+        Args:
+            index: 刚从 ``.csctx`` 恢复（或新建）的单卷内容索引。
+
+        Returns:
+            是否发生了上限变化（调用方据此把索引标记为待落盘，写回新上限）。
+        """
+        old = index.max_file_mb
+        new = self._max_file_mb
+        if old == new:
+            return False
+        cutoff = min(old, new) << 20
+        index.max_file_mb = new
+        for frn, stamp in index.snapshot_docs().items():
+            if (stamp & STAMP_MASK) > cutoff:
+                index.remove(frn)
+        return True
 
     # ================================================================== 工作处理
     def _handle(self, work: Work) -> None:
@@ -377,7 +454,9 @@ class ContentIndexEngine:
             self._snippet_cache.clear()
         for handle in self._selector.volumes():
             with self._lock:
-                self._indexes[handle.root] = ContentIndex(handle.root, handle.index.serial)
+                self._indexes[handle.root] = ContentIndex(
+                    handle.root, handle.index.serial, max_file_mb=self._max_file_mb
+                )
                 self._sizes[handle.root] = 0
                 self._reconciled.discard(handle.root)
             self._mark_dirty(handle.root)
@@ -408,28 +487,31 @@ class ContentIndexEngine:
             epoch = self._scope_epoch
 
         started = time.perf_counter()
-        plans: list[tuple[VolumeHandle, ContentIndex, list[TextDoc]]] = []
+        plans: list[tuple[VolumeHandle, ContentIndex, list[Candidate]]] = []
         for handle in targets:
             plan = self._plan_volume(handle, folders)
             if plan is not None:
                 plans.append(plan)
         total = sum(len(pending) for _, _, pending in plans)
-        self._set_progress(
-            0.0,
-            f"正在索引内容 0 / {total:,}" if total else "正在对齐内容索引…",
-        )
+        # 文案区分「首次建库 / 重建」与「重启后的增量追平」，用户一眼知道没在重扫全盘
+        incremental = any(index.doc_count > 0 for _, index, _ in plans)
+        label = "正在增量更新内容索引" if incremental else "正在索引内容"
+        if total:
+            with self._lock:
+                self._incremental = incremental
+            self._set_progress(0.0, f"{label} 0 / {total:,}")
         done = 0
         slice_started = time.monotonic()
         for handle, index, pending in plans:
-            for doc in pending:
+            for candidate in pending:
                 if self._stop.is_set():
                     return  # 退出中：本轮已索引的部分由退出落盘保留，下次启动接着对齐
-                self._index_document(index, doc)
+                doc = self._selector.document(handle, candidate)
+                if doc is not None:  # 槽位在扫描后失效（删除 / 改名）：跳过，由后续事件收口
+                    self._index_document(index, doc)
                 done += 1
-                if done % _PROGRESS_STEP == 0 or done == total:
-                    self._set_progress(
-                        done / max(1, total), f"正在索引内容 {done:,} / {total:,}"
-                    )
+                if total and (done % _PROGRESS_STEP == 0 or done == total):
+                    self._set_progress(done / total, f"{label} {done:,} / {total:,}")
                 slice_started = self._breathe_if_needed(slice_started)
                 if self._stop.is_set():
                     return
@@ -462,28 +544,26 @@ class ContentIndexEngine:
 
     def _plan_volume(
         self, handle: VolumeHandle, folders: tuple[str, ...]
-    ) -> tuple[VolumeHandle, ContentIndex, list[TextDoc]] | None:
-        """单卷对齐计划：摘除过期文档 + 返回需要（重新）索引的候选列表。"""
+    ) -> tuple[VolumeHandle, ContentIndex, list[Candidate]] | None:
+        """单卷对齐计划：摘除过期文档 + 返回需要（重新）索引的候选（不物化路径）。"""
         root = handle.root
-        with self._lock:
-            index = self._indexes.get(root)
-        if index is None:
-            index = ContentIndex(root, handle.index.serial)
-            with self._lock:
-                self._indexes[root] = index
-        subtree = self._selector.subtree(handle, folders)
-        candidates = self._selector.candidates(handle, folders) if subtree else []
-        by_frn = {doc.frn: doc for doc in candidates}
+        index = self._index_for(handle)
+        has_subtree = bool(self._selector.subtree(handle, folders))
+        candidates = self._selector.scan(handle, folders) if has_subtree else {}
         stamps = index.snapshot_docs()
         removed = 0
         for frn, stamp in stamps.items():
-            doc = by_frn.get(frn)
-            if doc is None or stamp != doc.stamp:
+            meta = candidates.get(frn)
+            if meta is None or stamp != meta.stamp:
                 if index.remove(frn):
                     removed += 1
         if removed:
             self._mark_dirty(root)
-        pending = [doc for doc in candidates if stamps.get(doc.frn) != doc.stamp]
+        pending = [
+            meta
+            for frn, meta in candidates.items()
+            if stamps.get(frn) != meta.stamp
+        ]
         return handle, index, pending
 
     def _index_document(self, index: ContentIndex, doc: TextDoc) -> None:
@@ -509,13 +589,9 @@ class ContentIndexEngine:
         handle = volumes.get(root)
         if handle is None:
             return  # 该卷尚未就绪：它的整卷对齐会覆盖这批变更
+        index = self._index_for(handle)
         with self._lock:
-            index = self._indexes.get(root)
             folders = self._folders
-        if index is None:
-            index = ContentIndex(root, handle.index.serial)
-            with self._lock:
-                self._indexes[root] = index
         subtree = self._selector.subtree(handle, folders)
         changed = 0
         stamps = index.snapshot_docs()

@@ -118,7 +118,8 @@ class ContentStatus:
 
     available: bool = True          # 内容引擎存在
     ready: bool = False             # 已完成首次对齐，可以搜内容
-    building: bool = False          # 正在全量对齐 / 重建
+    building: bool = False          # 正在对齐 / 重建 / 增量追平
+    incremental: bool = False       # 本次对齐是在已有持久化索引上做增量（非首次 / 重建）
     progress: float = -1.0          # 0~1 构建进度；-1 = 未知（不画进度条）
     docs: int = 0                   # 已索引文档数（含已扫描但无词条的文档）
     terms: int = 0                  # 词表大小

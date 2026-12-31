@@ -1577,6 +1577,55 @@ class VolumeIndex:
             self._subtree_version = self._dirs_version
             return self._subtree_cache
 
+    def _text_file_slots(
+        self, folders: tuple[str, ...], exts: frozenset[bytes]
+    ) -> list[tuple[int, int]]:
+        """候选文本文件的 ``(FRN, 槽位)``（调用方必须已持锁；按名称序，硬链接去重）。
+
+        文档筛选的唯一扫描实现：:meth:`list_text_files` 与 :meth:`text_file_meta`
+        共用它，保证「全量列出」与「增量对齐」对候选的判定完全一致。
+        """
+        subtree = self.subtree_dirs(folders)
+        if not subtree:
+            return []
+        out: list[tuple[int, int]] = []
+        seen: set[int] = set()
+        flags = self._flags
+        parent = self._parent
+        frn_arr = self._frn
+        name = self._name
+        off = self._name_off
+        length = self._name_len
+        for slot in self._order:
+            if flags[slot] & FLAG_DIR or parent[slot] not in subtree:
+                continue
+            start = off[slot]
+            raw = name[start : start + length[slot]]
+            dot = raw.rfind(b".")
+            if dot <= 0 or bytes(raw[dot:]).lower() not in exts:
+                continue
+            frn = frn_arr[slot]
+            if frn in seen:
+                continue
+            seen.add(frn)
+            out.append((frn, slot))
+        return out
+
+    def text_file_meta(
+        self, folders: tuple[str, ...], exts: frozenset[bytes]
+    ) -> list[tuple[int, int, int, int]]:
+        """候选文本文件的最小元数据 ``[(FRN, 槽位, 体积, 日期码), ...]``（按名称序）。
+
+        与 :meth:`list_text_files` 同源，但不解码文件名、不拼完整路径：内容索引启动
+        对齐时绝大多数文档基线没变，只有真正需要（重新）索引的文档才用槽位取
+        :meth:`entry` 物化路径。
+        """
+        with self._lock:
+            return [
+                (frn, slot, self._size_of(slot), self._mtime[slot])
+                for frn, slot in self._text_file_slots(folders, exts)
+            ]
+
     def list_text_files(
         self, folders: tuple[str, ...], exts: frozenset[bytes]
     ) -> list[EntryRef]:
@@ -1593,36 +1642,19 @@ class VolumeIndex:
             按名称序排列的 :class:`EntryRef` 列表（含实时拼出的完整路径）。
         """
         with self._lock:
-            subtree = self.subtree_dirs(folders)
-            if not subtree:
-                return []
             out: list[EntryRef] = []
-            seen: set[int] = set()
-            flags = self._flags
-            parent = self._parent
-            frn_arr = self._frn
-            name = self._name
-            off = self._name_off
-            length = self._name_len
-            for slot in self._order:
-                if flags[slot] & FLAG_DIR or parent[slot] not in subtree:
-                    continue
-                start = off[slot]
-                raw = name[start : start + length[slot]]
-                dot = raw.rfind(b".")
-                if dot <= 0 or bytes(raw[dot:]).lower() not in exts:
-                    continue
-                frn = frn_arr[slot]
-                if frn in seen:
-                    continue
-                seen.add(frn)
-                text = raw.decode("utf-8", "replace")
-                directory = self._dir_path(parent[slot])
+            for frn, slot in self._text_file_slots(folders, exts):
+                start = self._name_off[slot]
+                text = self._name[start : start + self._name_len[slot]].decode(
+                    "utf-8", "replace"
+                )
+                parent = self._parent[slot]
+                directory = self._dir_path(parent)
                 base = directory if directory.endswith("\\") else directory + "\\"
                 out.append(
                     EntryRef(
                         frn=frn,
-                        parent=parent[slot],
+                        parent=parent,
                         name=text,
                         dir=directory,
                         full_path=base + text,

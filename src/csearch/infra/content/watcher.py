@@ -33,7 +33,7 @@ class Work:
     frns: dict[str, set[int]] = field(default_factory=dict)
     #: 需要整卷对齐（与 FRN 索引重新比对）的卷根
     rescans: set[str] = field(default_factory=set)
-    #: 引擎级请求："scope"（范围变了）/ "rebuild"（丢弃重建）
+    #: 引擎级请求："scope"（范围 / 上限变了）/ "rebuild"（丢弃重建）/ "flush"（落盘间隔变了）
     flags: set[str] = field(default_factory=set)
     #: 监听已关闭（引擎退出）
     closed: bool = False

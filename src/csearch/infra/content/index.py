@@ -23,7 +23,7 @@ import threading
 from array import array
 
 from csearch.infra.content.tokenizer import is_cjk_char
-from csearch.models.constants import CONTENT_TF_MAX
+from csearch.models.constants import CONTENT_MAX_FILE_MB, CONTENT_TF_MAX
 
 #: 倒排表元素里 FRN 与词频的位划分：(frn << 8) | tf
 FRN_SHIFT = 8
@@ -42,9 +42,24 @@ def make_stamp(mtime_code: int, size: int) -> int:
 class ContentIndex:
     """单个卷的内容倒排索引（内存态）。"""
 
-    def __init__(self, root: str, serial: int = 0) -> None:
+    def __init__(
+        self,
+        root: str,
+        serial: int = 0,
+        *,
+        max_file_mb: int = CONTENT_MAX_FILE_MB,
+    ) -> None:
+        """初始化空索引。
+
+        Args:
+            root: 卷根（如 ``C:\\``）。
+            serial: 卷序列号（与 ``.csidx`` 一致；换盘 / 重格式化后旧索引作废）。
+            max_file_mb: 构建该索引时的单文件上限（MB）。写入 ``.csctx`` 文件头，
+                重启时据此判断上限是否变化，只重算受影响文档（见引擎 ``_adopt_limit``）。
+        """
         self.root = root
         self.serial = serial
+        self.max_file_mb = max_file_mb
         self._lock = threading.RLock()
         self._terms: dict[str, array] = {}
         self._docs: dict[int, int] = {}

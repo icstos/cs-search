@@ -105,6 +105,7 @@
 ```
 
 # TODO
+2026-12-31：修复 BUG「每次启动都对内容索引做全量重建，持久化 `.csctx` 没被复用」（版本 4.6.0）。根因：内容引擎线程与 MFT 索引线程同时起步，`ContentIndexEngine._load_existing` 启动最初扫描 `volumes()` 时 `.csidx` 还在后台加载（为空），什么都没恢复；随后卷就绪触发整卷对齐（`_plan_volume`）直接 `ContentIndex(root, serial)` 新建空索引，于是每次启动重读 / 重分词 / 重写全部文档并覆盖 `.csctx`。修复：① 持久化恢复收敛为唯一按需入口 `_index_for(handle)`（每卷每序列号只读一次盘，缺失 / 版本不符 / 损坏 / 卷序列号变化才从空索引开始），`_load_existing`、`_plan_volume`、`_apply_changes` 共用，无论卷何时就绪都先恢复 `.csctx` 再按基线增量对齐；② 对齐不再预先拼全部候选路径：`VolumeIndex._text_file_slots` 统一候选扫描，`text_file_meta` 只返回 `(FRN, 槽位, 体积, 日期码)`，`DocumentSelector.scan / document` 只对真正需要读盘的文档物化路径（原 `list_text_files` 语义不变）；③ `.csctx` 格式版本 2：文件头持久化 `max_file_mb` 配置指纹，上限变化只摘除体积大于 `min(旧, 新)` 上限的文档基线交给对齐重算（调大重读、调小剔除词条，其余零重读），运行期 `configure` 改上限同样生效；④ 仅改 `content_flush_seconds` 时发 `flush` 唤醒而不再触发整卷对齐；⑤ 状态文案区分首次建库「正在索引内容」与重启增量「正在增量更新内容索引」（`ContentStatus.incremental`，结果页卡片标题同步），无变更的启动不闪烁构建态。新增回归 `test_restart_with_late_volume_reuses_persisted_index`（晚到卷重启 0 次读盘）、`test_restart_with_late_volume_indexes_only_changed_document`（仅改动文档 1 次读盘）、`test_limit_change_reindexes_only_oversized_documents`（持久化 + 运行期上限变化只重算受影响文档）、`test_text_file_meta_matches_list_text_files`（候选元数据与完整列表一致可复算）。验证：全量 `unittest` 193 例通过、`compileall` 通过；临时探针复现旧实现第二次启动读 2 篇 → 修复后读 0 篇并清理探针。
 2026-12-30：滚动条实现代码清理（版本 4.5.9）。① 归一化逻辑收敛：`models/constants.py` 新增 `normalize_scrollbar(mode, width)`
 组合入口，`ConfigService` 的加载 / 保存与 `SettingsViewModel` 共用；JSON 存储只保留空值兜底与透传，不再重复 `strip/lower`
 与类型强转。② 设置写入去重：`SettingsViewModel` 的显示方式 / 宽度切换统一走 `_apply_scrollbar`，规范化 → 比较 → 落盘 →
